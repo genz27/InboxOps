@@ -580,19 +580,22 @@ class MailboxStore:
             ).fetchall()
         return [self._row_to_folder_entry(row) for row in rows]
 
-    def cache_messages(self, mailbox_id: int, method: str, messages: Iterable[Any]) -> list[CachedMessage]:
+    def cache_messages(
+        self, mailbox_id: int, method: str, messages: Iterable[Any], *, read_back: bool = True,
+    ) -> list[CachedMessage]:
         normalized_method = self._normalize_method_value(method)
         payloads = list(messages)
         if not payloads:
             return []
 
         now = self._utc_now()
-        cached_ids: list[str] = []
+        # Normalize before taking SQLite's writer lock, including any large MIME bodies.
+        records = [self._normalize_message_record(mailbox_id, normalized_method, item, now) for item in payloads]
+        cached_ids = [record["provider_message_id"] for record in records]
+        unique_ids = list(dict.fromkeys(cached_ids))
 
         with self._connect() as connection:
-            for item in payloads:
-                record = self._normalize_message_record(mailbox_id, normalized_method, item, now)
-                cached_ids.append(record["provider_message_id"])
+            for record in records:
                 connection.execute(
                     """
                     INSERT INTO message_cache (
@@ -741,13 +744,18 @@ class MailboxStore:
                         attachments=record["attachments"],
                         now=now,
                     )
-                self._refresh_search_document(connection, mailbox_id, normalized_method, record["provider_message_id"])
+            for start in range(0, len(unique_ids), 500):
+                self._refresh_search_documents(connection, mailbox_id, normalized_method, unique_ids[start:start + 500])
 
-        return [
-            item
-            for message_id in cached_ids
-            if (item := self.get_cached_message(mailbox_id, normalized_method, message_id)) is not None
-        ]
+        if not read_back:
+            return []
+        # The public store API preserves the original ordering, including repeated IDs.
+        by_id = {}
+        for start in range(0, len(unique_ids), 500):
+            ids = unique_ids[start:start + 500]
+            items = self.list_cached_messages(mailbox_id, method=normalized_method, message_ids=ids, limit=len(ids))
+            by_id.update((item.message_id, item) for item in items)
+        return [by_id[key] for key in cached_ids if key in by_id]
 
     def cache_message(self, mailbox_id: int, method: str, message: Any) -> CachedMessage | None:
         cached = self.cache_messages(mailbox_id, method, [message])
@@ -797,7 +805,7 @@ class MailboxStore:
                 """,
                 (mailbox_id, normalized_method, normalized_message_id, folder_id, now, now),
             )
-            self._refresh_search_document(connection, mailbox_id, normalized_method, normalized_message_id)
+            self._refresh_search_documents(connection, mailbox_id, normalized_method, [normalized_message_id])
 
     def get_cached_message(self, mailbox_id: int, method: str, message_id: str) -> CachedMessage | None:
         normalized_method = self._normalize_method_value(method)
@@ -914,6 +922,7 @@ class MailboxStore:
         is_flagged: bool | None = None,
         folder_id: str | None = None,
         importance: str | None = None,
+        read_back: bool = True,
     ) -> CachedMessage | None:
         normalized_method = self._normalize_method_value(method)
         normalized_message_id = self._require_non_empty_text(message_id, "缺少邮件标识")
@@ -946,8 +955,8 @@ class MailboxStore:
                 """,
                 [*parameters, now, mailbox_id, normalized_method, normalized_message_id],
             )
-            self._refresh_search_document(connection, mailbox_id, normalized_method, normalized_message_id)
-        return self.get_cached_message(mailbox_id, normalized_method, normalized_message_id)
+        # State fields are not indexed in message_search.
+        return self.get_cached_message(mailbox_id, normalized_method, normalized_message_id) if read_back else None
 
     def remove_cached_message(self, mailbox_id: int, method: str, message_id: str) -> bool:
         normalized_method = self._normalize_method_value(method)
@@ -1089,7 +1098,7 @@ class MailboxStore:
                     now,
                 ),
             )
-            self._refresh_search_document(connection, mailbox_id, normalized_method, normalized_message_id)
+            self._refresh_search_documents(connection, mailbox_id, normalized_method, [normalized_message_id])
 
         return (
             self.get_message_meta(mailbox_id, normalized_method, normalized_message_id)
@@ -1247,15 +1256,12 @@ class MailboxStore:
         sort_order: str = "desc",
     ) -> tuple[list[MessageSearchResult], int]:
         normalized_query = self._normalize_optional_string(query)
-        joins = [
-            "JOIN mailboxes AS mb ON mb.id = c.mailbox_id",
-            """
+        meta_join = """
             LEFT JOIN message_meta AS mm
-                ON mm.mailbox_id = c.mailbox_id
-                AND mm.method = c.method
+                ON mm.mailbox_id = c.mailbox_id AND mm.method = c.method
                 AND mm.provider_message_id = c.provider_message_id
-            """,
-        ]
+        """
+        filter_meta = tag or not include_snoozed or (normalized_query and not self._fts_enabled)
         conditions = ["1 = 1"]
         parameters: list[Any] = []
 
@@ -1284,15 +1290,14 @@ class MailboxStore:
 
         if normalized_query:
             if self._fts_enabled:
-                joins.append(
+                # Materialize the FTS hit set once. A direct join compares each hit
+                # against every cached mail, since the legacy document_id is unindexed.
+                conditions.append(
                     """
-                    JOIN message_search
-                        ON message_search.document_id = (
-                            CAST(c.mailbox_id AS TEXT) || '|' || c.method || '|' || c.provider_message_id
-                        )
+                    (CAST(c.mailbox_id AS TEXT) || '|' || c.method || '|' || c.provider_message_id)
+                    IN (SELECT document_id FROM message_search WHERE message_search MATCH ?)
                     """
                 )
-                conditions.append("message_search MATCH ?")
                 parameters.append(self._build_fts_query(normalized_query))
             else:
                 like_pattern = f"%{normalized_query.lower()}%"
@@ -1313,42 +1318,38 @@ class MailboxStore:
         where_clause = " AND ".join(conditions)
         order_direction = "ASC" if str(sort_order).strip().casefold() == "asc" else "DESC"
         offset = max(page - 1, 0) * page_size
-        join_clause = "\n".join(joins)
-
+        # Without the hint SQLite may execute the full-text subquery twice.
+        hint = "MATERIALIZED" if normalized_query and sqlite3.sqlite_version_info >= (3, 35) else ""
+        # Keep the count and page on one snapshot. Only hydrate the requested
+        # summaries; the LEFT JOIN also returns a total for an out-of-range page.
         with self._connect() as connection:
-            total = int(
-                connection.execute(
-                    f"""
-                    SELECT COUNT(*) AS total
-                    FROM message_cache AS c
-                    {join_clause}
-                    WHERE {where_clause}
-                    """,
-                    parameters,
-                ).fetchone()["total"]
-            )
             rows = connection.execute(
                 f"""
-                SELECT
-                    c.*,
-                    mb.label AS mailbox_label,
-                    mb.email AS mailbox_email,
-                    mm.tags_json,
-                    mm.follow_up,
-                    mm.notes,
-                    mm.snoozed_until,
-                    mm.status AS meta_status,
+                WITH hits AS {hint} (
+                    SELECT c.id, c.received_at FROM message_cache AS c
+                    {meta_join if filter_meta else ""}
+                    WHERE {where_clause}
+                ), page_ids AS (
+                    SELECT id FROM hits ORDER BY received_at {order_direction}, id DESC
+                    LIMIT ? OFFSET ?
+                )
+                SELECT totals.total, c.id, c.mailbox_id, c.method, c.provider_message_id,
+                    c.subject, c.sender, c.sender_name, c.received_at, c.is_read, c.is_flagged,
+                    c.importance, c.has_attachments, c.preview, c.folder_id, c.internet_message_id,
+                    c.conversation_id, mb.label AS mailbox_label, mb.email AS mailbox_email,
+                    mm.tags_json, mm.follow_up, mm.notes, mm.snoozed_until, mm.status AS meta_status,
                     mm.updated_at AS meta_updated_at
-                FROM message_cache AS c
-                {join_clause}
-                WHERE {where_clause}
+                FROM (SELECT COUNT(*) AS total FROM hits) AS totals
+                LEFT JOIN page_ids ON 1
+                LEFT JOIN message_cache AS c ON c.id = page_ids.id
+                LEFT JOIN mailboxes AS mb ON mb.id = c.mailbox_id
+                {meta_join}
                 ORDER BY c.received_at {order_direction}, c.id DESC
-                LIMIT ? OFFSET ?
                 """,
                 [*parameters, page_size, offset],
             ).fetchall()
 
-        return [self._row_to_search_result(row) for row in rows], total
+        return [self._row_to_search_result(row) for row in rows if row["id"] is not None], int(rows[0]["total"])
 
     def list_thread_messages(
         self,
@@ -2549,9 +2550,8 @@ class MailboxStore:
 
     def _build_fts_query(self, query: str) -> str:
         tokens = [token.strip() for token in query.replace('"', " ").split() if token.strip()]
-        if not tokens:
-            return ""
-        return " AND ".join(f"{token}*" for token in tokens)
+        # Treat addresses and hyphenated subjects as text, not FTS operators.
+        return " AND ".join(f'"{token}"*' for token in tokens) or '""'
 
     def _normalize_folder_record(
         self,
@@ -2707,61 +2707,29 @@ class MailboxStore:
             ],
         )
 
-    def _refresh_search_document(
-        self,
-        connection: sqlite3.Connection,
-        mailbox_id: int,
-        method: str,
-        message_id: str,
+    def _refresh_search_documents(
+        self, connection: sqlite3.Connection, mailbox_id: int, method: str, message_ids: list[str],
     ) -> None:
-        row = connection.execute(
-            """
-            SELECT
-                c.subject,
-                c.sender,
-                c.preview,
-                c.body_text,
-                COALESCE(mm.notes, '') AS notes,
-                COALESCE(mm.tags_text, '') AS tags_text
+        # document_id is UNINDEXED in existing FTS5 databases. Scan once per batch,
+        # not once per message, then index merged values (including saved notes).
+        placeholders = ", ".join("?" for _ in message_ids)
+        prefix = self._build_document_id(mailbox_id, method, "")
+        connection.execute(
+            f"DELETE FROM message_search WHERE document_id IN ({placeholders})",
+            [prefix + item for item in message_ids],
+        )
+        connection.execute(
+            f"""
+            INSERT INTO message_search (document_id, subject, sender, preview, body_text, notes, tags_text)
+            SELECT ? || c.provider_message_id, c.subject, c.sender, c.preview, c.body_text,
+                   COALESCE(mm.notes, ''), COALESCE(mm.tags_text, '')
             FROM message_cache AS c
             LEFT JOIN message_meta AS mm
-                ON mm.mailbox_id = c.mailbox_id
-                AND mm.method = c.method
+                ON mm.mailbox_id = c.mailbox_id AND mm.method = c.method
                 AND mm.provider_message_id = c.provider_message_id
-            WHERE c.mailbox_id = ? AND c.method = ? AND c.provider_message_id = ?
-            LIMIT 1
+            WHERE c.mailbox_id = ? AND c.method = ? AND c.provider_message_id IN ({placeholders})
             """,
-            (mailbox_id, method, message_id),
-        ).fetchone()
-        document_id = self._build_document_id(mailbox_id, method, message_id)
-        if not row:
-            if self._fts_enabled:
-                connection.execute("DELETE FROM message_search WHERE document_id = ?", (document_id,))
-            return
-
-        connection.execute("DELETE FROM message_search WHERE document_id = ?", (document_id,))
-        connection.execute(
-            """
-            INSERT INTO message_search (
-                document_id,
-                subject,
-                sender,
-                preview,
-                body_text,
-                notes,
-                tags_text
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                document_id,
-                str(row["subject"] or ""),
-                str(row["sender"] or ""),
-                str(row["preview"] or ""),
-                str(row["body_text"] or ""),
-                str(row["notes"] or ""),
-                str(row["tags_text"] or ""),
-            ),
+            [prefix, mailbox_id, method, *message_ids],
         )
 
     def _list_attachments_from_connection(

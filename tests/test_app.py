@@ -1579,3 +1579,67 @@ def test_audit_logs_and_sync_center_routes_return_persisted_state(tmp_path) -> N
     assert audit_response.status_code == 200
     audit_payload = audit_response.get_json()
     assert audit_payload["meta"]["total"] >= 1
+
+
+def test_compact_message_state_avoids_second_read_and_preserves_details(tmp_path) -> None:
+    store = MailboxStore(tmp_path / "state.db")
+    manager = RecordingManager()
+    client = build_client(store, manager)
+    mailbox = create_mailbox(store, label="State", email="state@example.invalid")
+    store.cache_message(mailbox.id, "graph_api", {"id": "m", "body_text": "keep body"})
+    store.update_message_meta(mailbox.id, "graph_api", "m", notes="keep notes")
+    params = {"mailbox_id": mailbox.id, "message_id": "m", "state_only": True}
+    for operation, field in (("read", "is_read"), ("flag", "is_flagged")):
+        response = client.post(f"/api/mailbox/message/{operation}-state", json={**params, field: True})
+        assert response.status_code == 200
+        assert response.json == {"message_id": "m", field: True}
+    assert not manager.detail_calls
+    cached = store.get_cached_message(mailbox.id, "graph_api", "m")
+    assert cached.is_read and cached.is_flagged
+    assert cached.body_text == "keep body" and cached.meta.notes == "keep notes"
+    invalid = client.post("/api/mailbox/message/read-state", json={**params, "is_read": True, "state_only": "yes"})
+    assert invalid.status_code == 400 and len(manager.read_calls) == 1
+    original = client.post("/api/mailbox/message/read-state", json={**params, "is_read": True, "state_only": False})
+    assert original.json["message"]["subject"] == "Detail subject" and len(manager.detail_calls) == 1
+
+
+def test_bounded_body_sync_and_failure_record(tmp_path) -> None:
+    from threading import Barrier
+
+    class ConcurrentManager(RecordingManager):
+        rendezvous = Barrier(4, timeout=5)
+        fail = False
+
+        def list_messages(self, config, request):
+            return [{"message_id": str(i), "subject": "summary"} for i in range(4)]
+
+        def get_message_detail(self, config, request):
+            self.rendezvous.wait()
+            if self.fail and request.message_id == "2":
+                raise MailboxError("simulated read failure")
+            return {"message_id": request.message_id, "body_text": "body " + request.message_id}
+
+    store = MailboxStore(tmp_path / "sync.db")
+    manager = ConcurrentManager()
+    client = build_client(store, manager)
+    mailbox = create_mailbox(store, label="Sync", email="sync@example.invalid")
+    params = {"mailbox_id": mailbox.id, "folder_limit": 1, "include_body": True}
+    completed = client.post("/api/mailbox/sync/run", json=params)
+    assert completed.json["results"][0]["job"]["status"] == "completed"
+    assert sorted(m.body_text for m in store.list_cached_messages(mailbox.id)) == [f"body {i}" for i in range(4)]
+    manager.fail = True
+    failed = client.post("/api/mailbox/sync/run", json=params)
+    assert failed.json["results"][0]["job"]["status"] == "failed"
+    assert "simulated read failure" in failed.json["results"][0]["job"]["error"]
+
+
+def test_only_fingerprinted_assets_are_immutable(tmp_path) -> None:
+    import re
+
+    client = build_client(MailboxStore(tmp_path / "assets.db"), RecordingManager())
+    index = client.get("/")
+    assert "immutable" not in index.cache_control
+    entry = re.search(r'src="(/static/frontend/assets/[^"]+\.js)"', index.get_data(as_text=True))[1]
+    assert client.get(entry).cache_control.immutable
+    assert not client.get("/static/app.js").cache_control.immutable
+    assert client.get("/api/auth/me").cache_control.no_store

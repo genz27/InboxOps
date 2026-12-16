@@ -110,6 +110,8 @@ export default function Accounts() {
   const [batchMethod, setBatchMethod] = useState<MethodValue>('graph_api');
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
 
+  const [accountPage, setAccountPage] = useState(1);
+  const selectedIds = useMemo(() => new Set(selectedAccountIds), [selectedAccountIds]);
   const filteredAccounts = useMemo(
     () =>
       accounts.filter((account) => {
@@ -132,13 +134,20 @@ export default function Accounts() {
     [accounts, searchQuery, methodFilter],
   );
 
+  const pageSize = 50;
+  const pageCount = Math.max(1, Math.ceil(filteredAccounts.length / pageSize));
+  const visiblePage = Math.min(accountPage, pageCount);
+  const visibleAccounts = filteredAccounts.slice((visiblePage - 1) * pageSize, visiblePage * pageSize);
+  useEffect(() => { setAccountPage(1); }, [searchQuery, methodFilter]);
+
   const loadAccounts = async () => {
     setLoading(true);
     setError('');
     try {
       const nextAccounts = await listMailboxes();
       setAccounts((current) => mergeAccountStatuses(nextAccounts, current));
-      setSelectedAccountIds((current) => current.filter((item) => nextAccounts.some((account) => account.id === item)));
+      const existing = new Set(nextAccounts.map((account) => account.id));
+      setSelectedAccountIds((current) => current.filter((item) => existing.has(item)));
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : '加载邮箱档案失败');
     } finally {
@@ -480,7 +489,7 @@ export default function Accounts() {
       ) : null}
 
       <div className="flex flex-1 flex-col overflow-hidden rounded-lg border border-white/10 bg-[#0a0a0a]">
-        <div className="flex-1 overflow-auto">
+        <div key={visiblePage} className="flex-1 overflow-auto">
           <table className="w-full text-left text-sm">
             <thead className="sticky top-0 border-b border-white/10 bg-[#0a0a0a] text-xs uppercase tracking-wide text-white/40">
               <tr>
@@ -488,9 +497,11 @@ export default function Accounts() {
                   <input
                     type="checkbox"
                     className="rounded border-white/20"
+                    aria-label="选择全部筛选结果（含其他页）"
+                    title="选择全部筛选结果（含其他页）"
                     checked={
                       filteredAccounts.length > 0 &&
-                      filteredAccounts.every((account) => selectedAccountIds.includes(account.id))
+                      filteredAccounts.every((account) => selectedIds.has(account.id))
                     }
                     onChange={(event) => {
                       if (event.target.checked) {
@@ -535,7 +546,7 @@ export default function Accounts() {
                   </td>
                 </tr>
               ) : (
-                filteredAccounts.map((account) => (
+                visibleAccounts.map((account) => (
                   <tr
                     key={account.id}
                     className="cursor-pointer transition duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] hover:bg-white/5"
@@ -545,7 +556,7 @@ export default function Accounts() {
                       <input
                         type="checkbox"
                         className="rounded border-white/20"
-                        checked={selectedAccountIds.includes(account.id)}
+                        checked={selectedIds.has(account.id)}
                         onClick={(event) => event.stopPropagation()}
                         onChange={() => handleToggleAccount(account.id)}
                       />
@@ -596,6 +607,14 @@ export default function Accounts() {
             </tbody>
           </table>
         </div>
+        {pageCount > 1 && (
+          <nav aria-label="邮箱档案分页" className="flex items-center justify-end gap-3 border-t border-white/10 p-2 text-xs text-white/70">
+            <span>全选包含所有匹配页</span>
+            <Button size="sm" variant="outline" disabled={visiblePage === 1} onClick={() => setAccountPage(visiblePage - 1)}>上一页</Button>
+            <span className="tabular-nums">{visiblePage} / {pageCount}</span>
+            <Button size="sm" variant="outline" disabled={visiblePage === pageCount} onClick={() => setAccountPage(visiblePage + 1)}>下一页</Button>
+          </nav>
+        )}
       </div>
 
       {editingAccount ? (

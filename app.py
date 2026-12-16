@@ -7,7 +7,8 @@ import json
 import os
 import re
 import secrets
-from dataclasses import asdict, is_dataclass
+from concurrent.futures import ThreadPoolExecutor, wait
+from dataclasses import fields, is_dataclass
 from datetime import timedelta
 from functools import wraps
 from io import StringIO
@@ -142,6 +143,8 @@ def create_app(
     frontend_index_file = frontend_dist_dir / "index.html"
 
     mailbox_manager = manager or MailboxManager()
+    # Shared across sync requests in this app, not a new pool for every folder.
+    sync_reads = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mail-sync")
     mailbox_store = store or MailboxStore(database_path or os.getenv("MAILBOX_DB_PATH", "data/mailboxes.db"))
     admin_user = admin_username or os.getenv("MAIL_ADMIN_USERNAME", "admin")
     admin_pass = admin_password or os.getenv("MAIL_ADMIN_PASSWORD", "admin123456")
@@ -203,6 +206,10 @@ def create_app(
         response.headers.setdefault("Referrer-Policy", "same-origin")
         if request.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store")
+        elif request.endpoint == "static" and response.status_code in (200, 304) and re.fullmatch(
+            r"/static/frontend/assets/[\w.-]+-[\w-]{8,}\.(?:js|css)", request.path
+        ):
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
         return response
 
     @app.get("/")
@@ -623,8 +630,9 @@ def create_app(
         method = _normalize_method(payload.get("method") or profile.preferred_method)
         config = _profile_to_config(profile, method=method)
         folders = mailbox_manager.list_folders(config, method)
-        mailbox_store.cache_folders(profile.id, method, _to_jsonable(folders))
-        return jsonify({"mailbox": _to_jsonable(profile), "method": method, "folders": _to_jsonable(folders)})
+        serialized = _to_jsonable(folders)
+        mailbox_store.cache_folders(profile.id, method, serialized)
+        return jsonify({"mailbox": _to_jsonable(profile), "method": method, "folders": serialized})
 
     @app.post("/api/mailbox/messages")
     @auth_required
@@ -636,8 +644,8 @@ def create_app(
         result = mailbox_manager.list_messages(config, query)
         messages = result.messages if hasattr(result, "messages") else result
         count = getattr(result, "returned", len(messages))
-        mailbox_store.cache_messages(profile.id, query.method, _to_jsonable(messages))
         serialized_messages = _to_jsonable(messages)
+        mailbox_store.cache_messages(profile.id, query.method, serialized_messages, read_back=False)
         message_ids = [
             str(item.get("message_id", ""))
             for item in serialized_messages
@@ -680,13 +688,14 @@ def create_app(
         result = mailbox_manager.list_messages(config, query)
         messages = result.messages if hasattr(result, "messages") else result
         count = getattr(result, "returned", len(messages))
-        mailbox_store.cache_messages(profile.id, query.method, _to_jsonable(messages))
+        serialized_messages = _to_jsonable(messages)
+        mailbox_store.cache_messages(profile.id, query.method, serialized_messages, read_back=False)
         return jsonify(
             {
                 "mailbox": _profile_to_public_mailbox(profile),
                 "method": query.method,
                 "folder": query.folder,
-                "messages": _to_jsonable(messages),
+                "messages": serialized_messages,
                 "count": count,
                 "meta": {
                     "total": getattr(result, "total", count),
@@ -710,7 +719,7 @@ def create_app(
         config = _profile_to_config(profile, method=detail_request.method)
         message = mailbox_manager.get_message_detail(config, detail_request)
         serialized_message = _to_jsonable(message)
-        mailbox_store.cache_message(profile.id, detail_request.method, serialized_message)
+        mailbox_store.cache_messages(profile.id, detail_request.method, [serialized_message], read_back=False)
         if isinstance(serialized_message, dict):
             message_id = str(serialized_message.get("message_id", "") or "")
             if message_id:
@@ -727,11 +736,12 @@ def create_app(
         detail_request = _build_detail_request(payload, default_method=profile.preferred_method)
         config = _profile_to_config(profile, method=detail_request.method)
         message = mailbox_manager.get_message_detail(config, detail_request)
-        mailbox_store.cache_message(profile.id, detail_request.method, _to_jsonable(message))
+        serialized_message = _to_jsonable(message)
+        mailbox_store.cache_messages(profile.id, detail_request.method, [serialized_message], read_back=False)
         return jsonify(
             {
                 "mailbox": _profile_to_public_mailbox(profile),
-                "message": _to_jsonable(message),
+                "message": serialized_message,
             }
         )
 
@@ -742,7 +752,14 @@ def create_app(
         profile = _resolve_mailbox(mailbox_store, payload)
         state_request = _build_read_state_request(payload, default_method=profile.preferred_method)
         config = _profile_to_config(profile, method=state_request.method)
-        mailbox_manager.update_read_state(config, state_request)
+        compact = _parse_bool(payload.get("state_only"), field_name="state_only", default=False)
+        result = mailbox_manager.update_read_state(config, state_request)
+        if compact:
+            value = _message_value(result, "is_read", state_request.is_read)
+            mailbox_store.update_cached_message_state(
+                profile.id, state_request.method, state_request.message_id, is_read=value, read_back=False,
+            )
+            return jsonify({"message_id": state_request.message_id, "is_read": value})
         message = mailbox_manager.get_message_detail(
             config,
             MailboxDetailRequest(
@@ -751,8 +768,9 @@ def create_app(
                 folder=state_request.folder,
             ),
         )
-        mailbox_store.cache_message(profile.id, state_request.method, _to_jsonable(message))
-        return jsonify({"mailbox": _to_jsonable(profile), "message": _to_jsonable(message)})
+        serialized_message = _to_jsonable(message)
+        mailbox_store.cache_messages(profile.id, state_request.method, [serialized_message], read_back=False)
+        return jsonify({"mailbox": _to_jsonable(profile), "message": serialized_message})
 
     @app.post("/api/mailbox/message/flag-state")
     @auth_required
@@ -761,7 +779,14 @@ def create_app(
         profile = _resolve_mailbox(mailbox_store, payload)
         state_request = _build_flag_state_request(payload, default_method=profile.preferred_method)
         config = _profile_to_config(profile, method=state_request.method)
-        mailbox_manager.update_flag_state(config, state_request)
+        compact = _parse_bool(payload.get("state_only"), field_name="state_only", default=False)
+        result = mailbox_manager.update_flag_state(config, state_request)
+        if compact:
+            value = _message_value(result, "is_flagged", state_request.is_flagged)
+            mailbox_store.update_cached_message_state(
+                profile.id, state_request.method, state_request.message_id, is_flagged=value, read_back=False,
+            )
+            return jsonify({"message_id": state_request.message_id, "is_flagged": value})
         message = mailbox_manager.get_message_detail(
             config,
             MailboxDetailRequest(
@@ -770,8 +795,9 @@ def create_app(
                 folder=state_request.folder,
             ),
         )
-        mailbox_store.cache_message(profile.id, state_request.method, _to_jsonable(message))
-        return jsonify({"mailbox": _to_jsonable(profile), "message": _to_jsonable(message)})
+        serialized_message = _to_jsonable(message)
+        mailbox_store.cache_messages(profile.id, state_request.method, [serialized_message], read_back=False)
+        return jsonify({"mailbox": _to_jsonable(profile), "message": serialized_message})
 
     @app.post("/api/mailbox/message/move")
     @auth_required
@@ -1378,22 +1404,31 @@ def create_app(
                     )
                     result = mailbox_manager.list_messages(config, query)
                     messages = result.messages if hasattr(result, "messages") else result
-                    mailbox_store.cache_messages(profile.id, method, _to_jsonable(messages))
+                    mailbox_store.cache_messages(profile.id, method, messages, read_back=False)
                     processed_messages += len(messages)
                     cached_messages += len(messages)
                     folders_synced += 1
                     last_message_at = ""
                     if include_body:
-                        for item in messages:
-                            message_id = str(getattr(item, "message_id", None) or item.get("message_id", ""))
-                            if not message_id:
+                        # Run independent provider reads concurrently. Bound both submitted
+                        # tasks and buffered bodies, then commit each group on one writer.
+                        width = 4 if method == "graph_api" else 2
+                        ids = [str(_message_value(item, "message_id") or "") for item in messages]
+                        for start in range(0, len(ids), width):
+                            pending = [
+                                sync_reads.submit(
+                                    mailbox_manager.get_message_detail, config,
+                                    MailboxDetailRequest(method=method, message_id=mid, folder=query.folder),
+                                )
+                                for mid in ids[start:start + width] if mid
+                            ]
+                            if not pending:
                                 continue
-                            detail = mailbox_manager.get_message_detail(
-                                config,
-                                MailboxDetailRequest(method=method, message_id=message_id, folder=query.folder),
-                            )
-                            mailbox_store.cache_message(profile.id, method, _to_jsonable(detail))
-                            last_message_at = getattr(detail, "received_at", None) or detail.get("received_at", last_message_at)
+                            wait(pending)
+                            details = [future.result() for future in pending]
+                            mailbox_store.cache_messages(profile.id, method, details, read_back=False)
+                            if not last_message_at:
+                                last_message_at = _message_value(details[0], "received_at") or ""
                     mailbox_store.upsert_sync_state(
                         mailbox_id=profile.id,
                         method=method,
@@ -1409,12 +1444,13 @@ def create_app(
                     cached_messages=cached_messages,
                     folders_synced=folders_synced,
                 )
-                if apply_rules:
+                enabled_rules = mailbox_store.list_rules(profile.id, enabled_only=True) if apply_rules else []
+                if enabled_rules:
                     _apply_rules_to_messages(
                         mailbox_manager,
                         mailbox_store,
                         profile,
-                        mailbox_store.list_rules(profile.id, enabled_only=True),
+                        enabled_rules,
                         mailbox_store.list_cached_messages(profile.id, method=method, limit=message_limit * folder_limit),
                         method=method,
                     )
@@ -2637,7 +2673,7 @@ def _label_for_method(method: str) -> str:
 
 def _to_jsonable(value: Any) -> Any:
     if is_dataclass(value):
-        return {key: _to_jsonable(item) for key, item in asdict(value).items()}
+        return {field.name: _to_jsonable(getattr(value, field.name)) for field in fields(value)}
     if isinstance(value, list):
         return [_to_jsonable(item) for item in value]
     if isinstance(value, tuple):

@@ -2,14 +2,16 @@ import React, { useEffect } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import MainLayout from './layouts/MainLayout';
 import Login from './pages/Login';
-import Workspace from './pages/Workspace';
-import Accounts from './pages/Accounts';
 import { FeedbackProvider } from './components/Feedback';
 import { getAuthMe } from './lib/api';
 import { useAppStore } from './store/useAppStore';
 
+const Workspace = React.lazy(() => import('./pages/Workspace'));
+const Accounts = React.lazy(() => import('./pages/Accounts'));
+
 function AuthBootstrap() {
-  const { authReady, setAuthState } = useAppStore();
+  const authReady = useAppStore((state) => state.authReady);
+  const setAuthState = useAppStore((state) => state.setAuthState);
 
   useEffect(() => {
     let cancelled = false;
@@ -41,14 +43,16 @@ function AuthBootstrap() {
   }
 
   return (
-    <Routes>
-      <Route path="/login" element={<Login />} />
-      <Route element={<MainLayout />}>
-        <Route path="/" element={<Workspace />} />
-        <Route path="/accounts" element={<Accounts />} />
-      </Route>
-      <Route path="*" element={<Navigate to="/" replace />} />
-    </Routes>
+    <React.Suspense fallback={<div role="status" className="grid min-h-dvh place-content-center text-sm text-white/65">加载中…</div>}>
+      <Routes>
+        <Route path="/login" element={<Login />} />
+        <Route element={<MainLayout />}>
+          <Route path="/" element={<Workspace />} />
+          <Route path="/accounts" element={<Accounts />} />
+        </Route>
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </React.Suspense>
   );
 }
 

@@ -46,7 +46,12 @@ async function copyToClipboard(text: string) {
 }
 
 export default function MainLayout() {
-  const { isAdmin, authReady, logout, username, accounts, activeMailboxId } = useAppStore();
+  const isAdmin = useAppStore((state) => state.isAdmin);
+  const authReady = useAppStore((state) => state.authReady);
+  const logout = useAppStore((state) => state.logout);
+  const username = useAppStore((state) => state.username);
+  const accounts = useAppStore((state) => state.accounts);
+  const activeMailboxId = useAppStore((state) => state.activeMailboxId);
   const { t, language, setLanguage } = useI18n();
   const navigate = useNavigate();
   const location = useLocation();

@@ -4,7 +4,7 @@ import base64
 import email
 import imaplib
 import re
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from email.header import decode_header
@@ -51,7 +51,7 @@ DEFAULT_IMPORTANCE = "all"
 DEFAULT_SORT_ORDER = "desc"
 TOKEN_CACHE_DEFAULT_TTL_SECONDS = 300
 
-FLAGS_PATTERN = re.compile(rb"FLAGS \((?P<flags>[^)]*)\)")
+FLAGS_PATTERN = re.compile(rb"FLAGS \((?P<flags>[^)]*)\)", re.I)
 IMAP_LIST_PATTERN = re.compile(rb'\((?P<flags>[^)]*)\)\s+"(?P<delimiter>[^"]*)"\s+(?P<name>.+)')
 TAG_PATTERN = re.compile(r"<[^>]+>")
 SCRIPT_STYLE_PATTERN = re.compile(r"(?is)<(script|style).*?>.*?</\1>")
@@ -59,6 +59,11 @@ HTML_BREAK_PATTERN = re.compile(
     r"(?is)</?(?:br|p|div|section|article|header|footer|li|tr|table|blockquote|h[1-6]|hr)[^>]*>"
 )
 IMAP_SUMMARY_FETCH_QUERY = "(FLAGS BODY.PEEK[])"
+IMAP_BATCH_SIZE = 20
+IMAP_PREVIEW_BYTES = 32768
+IMAP_BATCH_QUERY = f"(UID FLAGS RFC822.SIZE BODY.PEEK[]<0.{IMAP_PREVIEW_BYTES}>)"
+IMAP_UID_PATTERN = re.compile(rb"\bUID\s+(\d+)\b", re.I)
+IMAP_SIZE_PATTERN = re.compile(rb"\bRFC822\.SIZE\s+(\d+)\b", re.I)
 
 GRAPH_WELL_KNOWN_FOLDERS = {
     "inbox": {"label": "收件箱", "kind": "inbox"},
@@ -463,6 +468,7 @@ class OutlookMailboxManager:
     def __init__(self) -> None:
         self._token_cache: dict[tuple[str, str, str, str], TokenCacheEntry] = {}
         self._token_cache_lock = Lock()
+        self._token_requests: dict[tuple[str, str, str, str], Future[str]] = {}
 
     def get_overview(self, config: MailboxConfig) -> dict[str, Any]:
         cards: list[dict[str, Any]] = []
@@ -1207,28 +1213,18 @@ class OutlookMailboxManager:
                 keyword or config.has_attachments_only or config.importance not in {"", DEFAULT_IMPORTANCE, "all"}
             )
 
-            # 无本地过滤条件时按 UID 直接切片，总数精确
+            reverse = self._normalize_sort_order(config.sort_order) == "desc"
+            if reverse:
+                uid_list.reverse()
             if not needs_local_filter:
-                ordered_uids = list(reversed(uid_list))
-                total = len(ordered_uids)
                 start = (page - 1) * page_size
-                end = start + page_size
-                page_uids = ordered_uids[start:end]
-                messages = [
-                    item
-                    for item in (
-                        self._build_imap_summary(connection, uid, method, folder_name) for uid in page_uids
-                    )
-                    if item
-                ]
-                reverse = self._normalize_sort_order(config.sort_order) == "desc"
+                page_uids = uid_list[start:start + page_size]
+                messages = self._imap_summaries(connection, page_uids, method, folder_name)
                 messages.sort(key=lambda item: str(item.get("received_at", "")), reverse=reverse)
-                return messages, total
+                return messages, len(uid_list)
 
             window = min(max(max(page * page_size, config.top) * 4, 50), 500)
-            target_uids = list(reversed(uid_list[-window:]))
-            messages = [self._build_imap_summary(connection, uid, method, folder_name) for uid in target_uids]
-            messages = [item for item in messages if item]
+            messages = self._imap_summaries(connection, uid_list[:window], method, folder_name)
             return self._filter_and_paginate_messages(messages, config)
         finally:
             self._logout_imap(connection)
@@ -1248,7 +1244,11 @@ class OutlookMailboxManager:
             flags = self._extract_flags(data)
             message = email.message_from_bytes(raw_message)
             body_text, body_html = self._extract_message_bodies(message)
-            detail = self._normalize_imap_message(message_id, message, flags, method, folder_name)
+            attachments = self._extract_imap_attachments(message)
+            detail = self._normalize_imap_message(
+                message_id, message, flags, method, folder_name,
+                body_text=body_text, has_attachments=bool(attachments),
+            )
             detail.update(
                 {
                     "body": body_text,
@@ -1260,7 +1260,7 @@ class OutlookMailboxManager:
                     "headers": self._normalize_message_headers(message),
                     "internet_message_id": self._decode_header_value(message.get("Message-ID", "")),
                     "conversation_id": self._decode_header_value(message.get("Thread-Index", "")),
-                    "attachments": self._extract_imap_attachments(message),
+                    "attachments": attachments,
                 }
             )
             return detail
@@ -1475,6 +1475,56 @@ class OutlookMailboxManager:
         finally:
             self._logout_imap(connection)
 
+    def _imap_summaries(
+        self, connection: imaplib.IMAP4_SSL, uids: list[bytes], method: str, folder_name: str,
+    ) -> list[dict[str, Any]]:
+        # Bound each response, even for a folder containing very large attachments.
+        # UID FETCH may return out of order or include unsolicited flag changes.
+        summaries = []
+        for start in range(0, len(uids), IMAP_BATCH_SIZE):
+            batch = uids[start:start + IMAP_BATCH_SIZE]
+            try:
+                status, data = connection.uid("FETCH", b",".join(batch), IMAP_BATCH_QUERY)
+            except imaplib.IMAP4.abort:
+                raise
+            except imaplib.IMAP4.error:
+                # A server rejecting partial FETCH can still support normal PEEK.
+                status, data = "BAD", []
+            by_uid = {}
+            for i, item in enumerate(data or []):
+                if status != "OK" or not isinstance(item, tuple) or len(item) < 2:
+                    continue
+                header, raw = item[:2]
+                if not isinstance(header, bytes) or not isinstance(raw, bytes):
+                    continue
+                # imaplib leaves attributes following a literal in the next bytes element.
+                if i + 1 < len(data) and isinstance(data[i + 1], bytes):
+                    trailer = data[i + 1]
+                    if trailer.startswith((b" ", b")")):
+                        header += b" " + trailer
+                uid_match = IMAP_UID_PATTERN.search(header)
+                if not uid_match or uid_match[1] not in batch:
+                    continue
+                size = IMAP_SIZE_PATTERN.search(header)
+                truncated = int(size[1]) > len(raw) if size else len(raw) >= IMAP_PREVIEW_BYTES
+                parsed = email.message_from_bytes(raw)
+                uid = uid_match[1]
+                summary = self._normalize_imap_message(
+                    uid.decode("ascii"), parsed, self._extract_flags([(header, raw)]), method, folder_name,
+                )
+                # A cut MIME tree may hide an attachment, or a later plain-text
+                # alternative. Fall back rather than silently changing filter results.
+                if truncated and not (
+                    parsed.get_content_type() == "text/plain" and summary["preview"].endswith("…")
+                ):
+                    continue
+                by_uid[uid] = summary
+            for uid in batch:
+                summary = by_uid.get(uid) or self._build_imap_summary(connection, uid, method, folder_name)
+                if summary:
+                    summaries.append(summary)
+        return summaries
+
     def _build_imap_summary(
         self,
         connection: imaplib.IMAP4_SSL,
@@ -1483,7 +1533,8 @@ class OutlookMailboxManager:
         folder_name: str,
     ) -> dict[str, Any] | None:
         status, data = connection.uid("FETCH", uid, IMAP_SUMMARY_FETCH_QUERY)
-        if status != "OK" or not data:
+        if status != "OK" or not data or not any(isinstance(item, tuple) for item in data):
+            # A message can be expunged between SEARCH and FETCH.
             return None
         raw_message = self._extract_raw_message(data)
         flags = self._extract_flags(data)
@@ -1497,9 +1548,17 @@ class OutlookMailboxManager:
         flags: set[str],
         method: str,
         folder_name: str,
+        *,
+        body_text: str | None = None,
+        has_attachments: bool | None = None,
     ) -> dict[str, Any]:
         sender_name, sender_address = parseaddr(self._decode_header_value(message.get("From", "")))
-        body_text, _ = self._extract_message_bodies(message)
+        if body_text is None:
+            body_text, _ = self._extract_message_bodies(message)
+        if has_attachments is None:
+            has_attachments = any(
+                part.get_filename() or part.get_content_disposition() == "attachment" for part in message.walk()
+            )
         return {
             "id": message_id,
             "message_id": message_id,
@@ -1510,7 +1569,7 @@ class OutlookMailboxManager:
             "sender_name": sender_name,
             "received_at": self._normalize_received_at(message.get("Date", "")),
             "is_read": "\\Seen" in flags,
-            "has_attachments": bool(self._extract_imap_attachments(message)),
+            "has_attachments": has_attachments,
             "preview": self._summarize_text(body_text),
             "internet_message_id": self._decode_header_value(message.get("Message-ID", "")),
             "folder": folder_name,
@@ -1610,17 +1669,36 @@ class OutlookMailboxManager:
         request_error_message: str,
     ) -> str:
         cache_key = self._build_token_cache_key(cache_scope, client_id, refresh_token, proxy)
-        cached_token = self._get_cached_access_token(cache_key)
-        if cached_token:
-            return cached_token
-        response = requests.post(url, data=payload, proxies=self._build_requests_proxies(proxy), timeout=30)
-        self._raise_for_response(response, request_error_message)
-        response_payload = response.json()
-        token = response_payload.get("access_token")
-        if not token:
-            raise MailboxError(missing_token_message)
-        self._store_cached_access_token(cache_key, token, response_payload.get("expires_in"))
-        return token
+        # Only elect a leader under the lock. Network I/O and waiting on another
+        # caller never block an unrelated account, scope or proxy.
+        with self._token_cache_lock:
+            entry = self._token_cache.get(cache_key)
+            if entry and entry.expires_at > datetime.now(UTC):
+                return entry.access_token
+            self._token_cache.pop(cache_key, None)
+            pending = self._token_requests.get(cache_key)
+            leader = pending is None
+            if leader:
+                pending = self._token_requests[cache_key] = Future()
+        if not leader:
+            return pending.result()
+
+        try:
+            response = requests.post(url, data=payload, proxies=self._build_requests_proxies(proxy), timeout=30)
+            self._raise_for_response(response, request_error_message)
+            response_payload = response.json()
+            token = response_payload.get("access_token")
+            if not token:
+                raise MailboxError(missing_token_message)
+            self._store_cached_access_token(cache_key, token, response_payload.get("expires_in"))
+            pending.set_result(token)
+            return token
+        except BaseException as exc:
+            pending.set_exception(exc)
+            raise
+        finally:
+            with self._token_cache_lock:
+                self._token_requests.pop(cache_key, None)
 
     @staticmethod
     def _build_token_cache_key(
@@ -1630,17 +1708,6 @@ class OutlookMailboxManager:
         proxy: str | None,
     ) -> tuple[str, str, str, str]:
         return (cache_scope, client_id, refresh_token, proxy or "")
-
-    def _get_cached_access_token(self, cache_key: tuple[str, str, str, str]) -> str | None:
-        now = datetime.now(UTC)
-        with self._token_cache_lock:
-            entry = self._token_cache.get(cache_key)
-            if not entry:
-                return None
-            if entry.expires_at <= now:
-                self._token_cache.pop(cache_key, None)
-                return None
-            return entry.access_token
 
     def _store_cached_access_token(self, cache_key: tuple[str, str, str, str], token: str, expires_in: Any) -> None:
         ttl_seconds = self._normalize_token_ttl(expires_in)
@@ -1663,7 +1730,7 @@ class OutlookMailboxManager:
     def _open_imap_connection(self, account: str, access_token: str, method: str) -> imaplib.IMAP4_SSL:
         server = IMAP_SERVER_OLD if method == METHOD_IMAP_OLD else IMAP_SERVER_NEW
         try:
-            connection = imaplib.IMAP4_SSL(server, IMAP_PORT)
+            connection = imaplib.IMAP4_SSL(server, IMAP_PORT, timeout=30)
             auth_string = f"user={account}\1auth=Bearer {access_token}\1\1".encode("utf-8")
             connection.authenticate("XOAUTH2", lambda _: auth_string)
             return connection
@@ -2018,7 +2085,7 @@ class OutlookMailboxManager:
             html_fallback = ""
             for part in message.walk():
                 content_type = part.get_content_type()
-                if part.get_content_disposition() == "attachment":
+                if content_type not in {"text/plain", "text/html"} or part.get_content_disposition() == "attachment":
                     continue
                 payload = part.get_payload(decode=True)
                 if payload is None:
