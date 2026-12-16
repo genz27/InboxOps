@@ -127,105 +127,111 @@ export function MessageReader({
 }: MessageReaderProps) {
   return (
     <div className={cn('min-w-0 flex-1 bg-black', !activeMessageId ? 'hidden md:flex md:flex-col' : 'flex flex-col')}>
-      {loadingDetail ? (
-        <div className="flex flex-1 items-center justify-center gap-2 text-sm text-white/45">
-          <LoaderCircle className="h-4 w-4 animate-spin" />
+      <span className="sr-only" role="status">{loadingDetail ? labels.loading : ''}</span>
+      {loadingDetail && !activeMessage ? (
+        <div className="flex flex-1 items-center justify-center gap-2 text-sm text-white/65">
+          <Button variant="ghost" size="icon" title="返回邮件列表" onClick={onCloseMessage}>
+            <ChevronLeft className="h-4 w-4" />
+          </Button>
+          <LoaderCircle className="h-4 w-4 motion-safe:animate-spin" />
           {labels.loading}
         </div>
       ) : activeMessage ? (
         <>
           <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-white/10 px-4 py-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <Button variant="ghost" size="icon" className="md:hidden" onClick={onCloseMessage}>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button variant="ghost" size="icon" title="返回邮件列表" className="md:hidden" onClick={onCloseMessage}>
                 <ChevronLeft className="h-4 w-4" />
               </Button>
-              {isDraftFolder(activeMessage, activeFolderId) ? (
+              <fieldset disabled={loadingDetail || !!busyAction} className="flex min-w-0 flex-wrap items-center gap-1.5">
+                {isDraftFolder(activeMessage, activeFolderId) ? (
+                  <Button
+                    variant="outline"
+                    size="icon"
+                    className="h-8 w-8"
+                    disabled={!capabilities.canSaveDraft}
+                    title={capabilities.canSaveDraft ? '编辑草稿' : capabilities.writeUnsupportedHint}
+                    onClick={() => onEditDraft(activeMessage)}
+                  >
+                    <FilePlus2 className="h-4 w-4" />
+                  </Button>
+                ) : null}
                 <Button
-                  variant="outline"
+                  variant="ghost"
                   size="icon"
                   className="h-8 w-8"
-                  disabled={!capabilities.canSaveDraft}
-                  title={capabilities.canSaveDraft ? '编辑草稿' : capabilities.writeUnsupportedHint}
-                  onClick={() => onEditDraft(activeMessage)}
+                  disabled={!capabilities.canReply}
+                  title={capabilities.canReply ? '回复' : capabilities.writeUnsupportedHint}
+                  onClick={() => onReply(activeMessage)}
                 >
-                  <FilePlus2 className="h-4 w-4" />
+                  <Reply className="h-4 w-4" />
                 </Button>
-              ) : null}
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8"
-                disabled={!capabilities.canReply}
-                title={capabilities.canReply ? '回复' : capabilities.writeUnsupportedHint}
-                onClick={() => onReply(activeMessage)}
-              >
-                <Reply className="h-4 w-4" />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8"
-                disabled={!capabilities.canReply}
-                title={capabilities.canReply ? '回复全部' : capabilities.writeUnsupportedHint}
-                onClick={() => onReplyAll(activeMessage)}
-              >
-                <ReplyAll className="h-4 w-4" />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8"
-                disabled={!capabilities.canForward}
-                title={capabilities.canForward ? '转发' : capabilities.writeUnsupportedHint}
-                onClick={() => onForward(activeMessage)}
-              >
-                <Forward className="h-4 w-4" />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8"
-                title={activeMessage.is_read ? labels.markUnread : labels.markRead}
-                onClick={() => onToggleRead(!activeMessage.is_read)}
-              >
-                {activeMessage.is_read ? <Mail className="h-4 w-4" /> : <MailOpen className="h-4 w-4" />}
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8"
-                title={activeMessage.is_flagged ? labels.unstar : labels.star}
-                onClick={() => onToggleFlag(!activeMessage.is_flagged)}
-              >
-                <Star className={cn('h-4 w-4', activeMessage.is_flagged && 'fill-amber-400 text-amber-400')} />
-              </Button>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8"
-                title={`${labels.archive} (e)`}
-                onClick={() => onArchive(activeMessage.id)}
-              >
-                <Archive className="h-4 w-4" />
-              </Button>
-              <Button
-                variant="destructive"
-                size="icon"
-                className="h-8 w-8"
-                title={`${labels.delete} (Delete)`}
-                onClick={onDelete}
-              >
-                <Trash2 className="h-4 w-4" />
-              </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8"
+                  disabled={!capabilities.canReply}
+                  title={capabilities.canReply ? '回复全部' : capabilities.writeUnsupportedHint}
+                  onClick={() => onReplyAll(activeMessage)}
+                >
+                  <ReplyAll className="h-4 w-4" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8"
+                  disabled={!capabilities.canForward}
+                  title={capabilities.canForward ? '转发' : capabilities.writeUnsupportedHint}
+                  onClick={() => onForward(activeMessage)}
+                >
+                  <Forward className="h-4 w-4" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8"
+                  title={activeMessage.is_read ? labels.markUnread : labels.markRead}
+                  onClick={() => onToggleRead(!activeMessage.is_read)}
+                >
+                  {activeMessage.is_read ? <Mail className="h-4 w-4" /> : <MailOpen className="h-4 w-4" />}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8"
+                  title={activeMessage.is_flagged ? labels.unstar : labels.star}
+                  onClick={() => onToggleFlag(!activeMessage.is_flagged)}
+                >
+                  <Star className={cn('h-4 w-4', activeMessage.is_flagged && 'fill-amber-400 text-amber-400')} />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8"
+                  title={`${labels.archive} (e)`}
+                  onClick={() => onArchive(activeMessage.id)}
+                >
+                  <Archive className="h-4 w-4" />
+                </Button>
+                <Button
+                  variant="destructive"
+                  size="icon"
+                  className="h-8 w-8"
+                  title={`${labels.delete} (Delete)`}
+                  onClick={onDelete}
+                >
+                  <Trash2 className="h-4 w-4" />
+                </Button>
+              </fieldset>
             </div>
-            <div className="text-xs text-white/45">{methodLabel(activeMethod)}</div>
+            <div className="hidden rounded-md bg-white/5 px-2 py-1 text-xs text-white/65 xl:block">{methodLabel(activeMethod)}</div>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+          <div key={activeMessageId} aria-busy={loadingDetail} className="min-h-0 flex-1 overflow-y-auto px-4 py-5 [overflow-wrap:anywhere] xl:px-6">
             <div className="mb-6">
-              <div className="mb-2 flex items-start justify-between gap-4">
-                <h1 className="text-2xl font-semibold text-white">{activeMessage.subject}</h1>
-                <div className="flex items-center gap-1 text-sm text-white/45">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <h1 className="text-xl font-semibold tracking-tight text-white xl:text-2xl">{activeMessage.subject}</h1>
+                <div className="flex items-center gap-1 text-xs text-white/60">
                   <Clock className="h-3.5 w-3.5" />
                   {formatMailDate(activeMessage.date)}
                 </div>
@@ -233,7 +239,7 @@ export function MessageReader({
               <div className="space-y-1 text-sm text-white/70">
                 <div>
                   <span className="font-medium">{activeMessage.sender}</span>
-                  <span className="ml-2 text-white/40">{activeMessage.mailboxEmail || activeMailbox?.email}</span>
+                  <span className="ml-2 text-white/55">{activeMessage.mailboxEmail || activeMailbox?.email}</span>
                 </div>
                 <div>
                   {labels.to}: {activeMessage.to_recipients.join(', ') || '-'}
@@ -266,18 +272,18 @@ export function MessageReader({
                 </div>
               ) : null}
               {loadingDetail ? (
-                <div className="mt-3 flex items-center gap-2 text-xs text-white/45">
-                  <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                <div className="mt-3 flex items-center gap-2 text-xs text-sky-300">
+                  <LoaderCircle className="h-3.5 w-3.5 motion-safe:animate-spin" />
                   正在加载完整正文…
                 </div>
               ) : null}
             </div>
 
             <div className={cn('mb-6 grid gap-4', !detailSidebarCollapsed && 'xl:grid-cols-[minmax(0,1.3fr)_minmax(320px,0.9fr)]')}>
-              <div className="rounded-xl border border-white/10 p-4">
-                <div className="mb-3 flex items-center justify-between">
-                  <h3 className="text-sm font-semibold">消息视图</h3>
-                  <div className="flex items-center gap-1">
+              <div className="min-w-0 rounded-xl border border-white/10 bg-[#0b0d10] p-3 xl:p-4">
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3">
+                  <h3 className="shrink-0 text-sm font-semibold text-white/85">消息视图</h3>
+                  <div className="flex flex-wrap items-center gap-1" inert={loadingDetail}>
                     <Button variant={viewMode === 'html' ? 'secondary' : 'ghost'} size="sm" onClick={() => onViewModeChange('html')}>
                       {labels.htmlView}
                     </Button>
@@ -299,23 +305,25 @@ export function MessageReader({
                   </div>
                 </div>
 
-                {viewMode === 'html' ? (
+                {loadingDetail ? (
+                  <p className="min-h-32 text-sm leading-7 text-white/75">{activeMessage.preview}</p>
+                ) : viewMode === 'html' ? (
                   activeMessage.body_html ? (
                     <SafeHtml html={activeMessage.body_html} minHeight={320} />
                   ) : (
-                    <pre className="whitespace-pre-wrap text-sm text-white/75">{activeMessage.body_text}</pre>
+                    <pre className="whitespace-pre-wrap font-sans text-sm leading-7 text-white/85">{activeMessage.body_text}</pre>
                   )
                 ) : null}
-                {viewMode === 'text' ? (
-                  <pre className="whitespace-pre-wrap text-sm text-white/75">{activeMessage.body_text}</pre>
+                {!loadingDetail && viewMode === 'text' ? (
+                  <pre className="whitespace-pre-wrap font-sans text-sm leading-7 text-white/85">{activeMessage.body_text}</pre>
                 ) : null}
-                {viewMode === 'headers' ? (
+                {!loadingDetail && viewMode === 'headers' ? (
                   <pre className="whitespace-pre-wrap rounded-lg bg-white/5 p-3 text-xs text-white/70">
                     {activeMessage.headers || '(无 Headers)'}
                   </pre>
                 ) : null}
 
-                {activeMessage.attachments.length > 0 ? (
+                {!loadingDetail && activeMessage.attachments.length > 0 ? (
                   <div className="mt-6 border-t border-white/10 pt-4">
                     <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold">
                       <Paperclip className="h-4 w-4" />
@@ -347,7 +355,7 @@ export function MessageReader({
                 ) : null}
               </div>
 
-              {!detailSidebarCollapsed ? (
+              {!loadingDetail && !detailSidebarCollapsed ? (
                 <div className="space-y-4">
                   <div className="rounded-xl border border-white/10 p-4">
                     <div className={cn('flex items-center justify-between gap-2', metaPanelCollapsed ? 'mb-0' : 'mb-3')}>
@@ -489,7 +497,7 @@ export function MessageReader({
               ) : null}
             </div>
 
-            <div className="rounded-xl border border-white/10 p-4 text-xs text-white/45">
+            <div className="border-t border-white/10 pt-4 text-xs text-white/55">
               <div className="flex gap-2">
                 <span className="min-w-24 font-medium">{labels.messageId}:</span>
                 <span className="break-all font-mono">{activeMessage.internet_message_id || activeMessage.id}</span>

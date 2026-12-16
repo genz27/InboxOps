@@ -13,7 +13,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { MouseEvent } from 'react';
+import { useEffect, useState, type MouseEvent } from 'react';
 import { Badge } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
@@ -117,9 +117,9 @@ function MailboxList({
           <div
             key={account.id}
             className={cn(
-              'group rounded-lg border px-2 py-2 transition-colors',
+              'group relative rounded-lg border px-2 py-2 transition-colors',
               activeMailboxId === account.id
-                ? 'border-white/20 bg-white/10'
+                ? 'border-sky-400/30 bg-sky-400/10'
                 : 'border-transparent hover:bg-white/5',
             )}
           >
@@ -130,7 +130,7 @@ function MailboxList({
                     {pinned ? <Pin className="h-3 w-3 shrink-0 text-amber-500" /> : null}
                     <div className="truncate text-sm font-medium">{account.label || account.email}</div>
                   </div>
-                  <div className="truncate text-xs text-white/45">{account.email}</div>
+                  <div className="truncate text-xs text-white/60">{account.email}</div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
                   {(account.unreadCount ?? 0) > 0 ? (
@@ -150,9 +150,9 @@ function MailboxList({
                   />
                 </div>
               </div>
-              <div className="mt-1.5 text-[11px] text-white/45">{methodLabel(account.preferredMethod)}</div>
+              <div className="mt-2 text-[11px] text-white/60">{methodLabel(account.preferredMethod)}</div>
             </button>
-            <div className="mt-2 hidden flex-wrap gap-1 group-hover:flex">
+            <div className="absolute bottom-1 right-1 flex gap-0.5 rounded-md bg-[#10171c] shadow-sm sm:pointer-events-none sm:opacity-0 sm:group-hover:pointer-events-auto sm:group-hover:opacity-100 sm:group-focus-within:pointer-events-auto sm:group-focus-within:opacity-100">
               <Button
                 variant="ghost"
                 size="sm"
@@ -233,6 +233,8 @@ export function MailboxSidebar({
   onDeleteFolder,
   onSelectFolder,
 }: MailboxSidebarProps) {
+  const [limit, setLimit] = useState(32);
+  useEffect(() => setLimit(32), [deferredMailboxQuery]);
   return (
     <>
       <div
@@ -280,12 +282,20 @@ export function MailboxSidebar({
             </button>
           ) : null}
         </div>
-        <div className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-1">
+        <div
+          key={deferredMailboxQuery}
+          className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-1"
+          onScroll={({ currentTarget: el }) => {
+            if (limit < filteredAccounts.length && el.scrollHeight - el.scrollTop - el.clientHeight < 240) {
+              setLimit(limit + 32);
+            }
+          }}
+        >
           <MailboxList
             loadingAccounts={loadingAccounts}
             loadingLabel={loadingLabel}
             accounts={accounts}
-            filteredAccounts={filteredAccounts}
+            filteredAccounts={filteredAccounts.slice(0, limit)}
             pinnedIds={pinnedIds}
             activeMailboxId={activeMailboxId}
             accountActionBusy={accountActionBusy}
@@ -295,6 +305,11 @@ export function MailboxSidebar({
             onTestAccount={onTestAccount}
             onOpenAccounts={onOpenAccounts}
           />
+          {limit < filteredAccounts.length && (
+            <Button className="w-full" size="sm" variant="ghost" onClick={() => setLimit(limit + 32)}>
+              显示更多 · {limit}/{filteredAccounts.length}
+            </Button>
+          )}
         </div>
       </div>
 

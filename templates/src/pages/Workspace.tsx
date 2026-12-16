@@ -34,9 +34,8 @@ import {
   saveDraft,
   searchMessages,
   sendMessage,
-  updateFlagState,
+  patchMessageState,
   updateMessageMeta,
-  updateReadState,
   updateRule,
 } from '../lib/api';
 import {
@@ -165,7 +164,7 @@ export default function Workspace() {
   const [messages, setMessages] = useState<Email[]>([]);
   const [listMeta, setListMeta] = useState<PaginationMeta>(EMPTY_PAGINATION);
   const [selectedMessageIds, setSelectedMessageIds] = useState<string[]>([]);
-  const [activeFolderId, setActiveFolderId] = useState('');
+  const [activeFolderId, setActiveFolderId] = useState('INBOX');
   const [activeMessageId, setActiveMessageId] = useState('');
   const [activeMessage, setActiveMessage] = useState<Email | null>(null);
   const [threadItems, setThreadItems] = useState<Email[]>([]);
@@ -173,14 +172,14 @@ export default function Workspace() {
   const [syncItems, setSyncItems] = useState<SyncStatusRecord[]>([]);
   const [rules, setRules] = useState<RuleRecord[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
-  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const [deferredSearchQuery, setDeferredSearchQuery] = useState('');
   const [filterUnread, setFilterUnread] = useState(false);
   const [filterStarred, setFilterStarred] = useState(false);
   const [filterAttachment, setFilterAttachment] = useState(false);
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('desc');
   const [page, setPage] = useState(1);
   const [viewMode, setViewMode] = useState<ViewMode>('html');
-  const [loadingAccounts, setLoadingAccounts] = useState(false);
+  const [loadingAccounts, setLoadingAccounts] = useState(true);
   const [loadingFolders, setLoadingFolders] = useState(false);
   const [loadingMessages, setLoadingMessages] = useState(false);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -216,9 +215,13 @@ export default function Workspace() {
   const listSearchRef = useRef<HTMLInputElement | null>(null);
   const toolsMenuRef = useRef<HTMLDivElement | null>(null);
   const seenMessageIdsRef = useRef<Set<string>>(new Set());
-  const messagesRequestIdRef = useRef(0);
-  const detailRequestIdRef = useRef(0);
-  const foldersRequestIdRef = useRef(0);
+  const accountsRequest = useRef<AbortController | null>(null);
+  const foldersRequest = useRef<AbortController | null>(null);
+  const messagesRequest = useRef<AbortController | null>(null);
+  const detailRequest = useRef<AbortController | null>(null);
+  const opsRequestId = useRef(0);
+  const ruleRequestId = useRef(0);
+  const globalSearchRequest = useRef<AbortController | null>(null);
   const loadingMessagesRef = useRef(false);
   const loadingDetailRef = useRef(false);
   const busyActionRef = useRef('');
@@ -229,7 +232,19 @@ export default function Workspace() {
   );
   const activeMethod: MethodValue = activeMailbox?.preferredMethod ?? 'graph_api';
   const capabilities = useMemo(() => methodCapabilities(activeMethod), [activeMethod]);
-  const activeFolder = useMemo(() => folders.find((folder) => folder.id === activeFolderId) ?? null, [folders, activeFolderId]);
+  // Both Graph and IMAP accept INBOX. Fetch the first page in parallel with folder discovery.
+  const activeFolder = useMemo(
+    () => folders.find((folder) => folder.id === activeFolderId)
+      ?? (activeFolderId === 'INBOX' ? folders.find((folder) => folder.type === 'inbox') : null) ?? null,
+    [folders, activeFolderId],
+  );
+  const scope = JSON.stringify([activeMailboxId, activeMethod, activeFolderId]);
+  const currentScope = useRef(scope);
+  const currentMessageId = useRef(activeMessageId);
+  React.useLayoutEffect(() => {
+    currentScope.current = scope;
+    currentMessageId.current = activeMessageId;
+  }, [scope, activeMessageId]);
   const allVisibleSelected = messages.length > 0 && messages.every((message) => selectedMessageIds.includes(message.id));
   const syncStatus = syncItems[0] ?? null;
   const latestJob = syncStatus?.jobs?.[0] ?? null;
@@ -245,7 +260,7 @@ export default function Workspace() {
         activeMessage?.body_text,
         activeMessage?.body_html ? activeMessage.body_html.replace(/<[^>]+>/g, ' ') : '',
       ),
-    [activeMessage],
+    [activeMessage?.subject, activeMessage?.preview, activeMessage?.body_text, activeMessage?.body_html],
   );
 
   useEffect(() => {
@@ -302,47 +317,77 @@ export default function Workspace() {
     return () => window.removeEventListener('pointerdown', onPointerDown);
   }, [toolsMenuOpen]);
 
+  function closeMessage() {
+    detailRequest.current?.abort();
+    currentMessageId.current = '';
+    setLoadingDetail(false);
+    setActiveMessageId('');
+    setActiveMessage(null);
+    setThreadItems([]);
+  }
+
   async function loadAccounts() {
+    accountsRequest.current?.abort();
+    const controller = new AbortController();
+    accountsRequest.current = controller;
     setLoadingAccounts(true);
-    try {
-      const items = await listMailboxes();
+    const showFirstPage = (items: EmailAccount[]) => {
+      if (controller.signal.aborted) return;
       setAccounts(items);
-      setActiveMailboxId((current) => {
-        if (items.some((item) => item.id === current)) {
-          return current;
-        }
-        const firstId = items[0]?.id ?? '';
-        if (firstId) {
-          setRecentIds(touchRecentMailbox(firstId));
-        }
-        return firstId;
+      setLoadingAccounts(false);
+      const firstId = items[0]?.id ?? '';
+      setActiveMailboxId(firstId);
+      if (firstId) {
+        setRecentIds(touchRecentMailbox(firstId));
+        setActiveFolderId('INBOX');
+      }
+    };
+    let firstPageShown = false;
+    try {
+      const items = await listMailboxes({
+        signal: controller.signal,
+        onFirstPage: (first) => {
+          firstPageShown = true;
+          showFirstPage(first);
+        },
       });
-      if (items.length === 0) {
+      if (controller.signal.aborted) return;
+      if (!firstPageShown) {
+        showFirstPage(items);
+      } else {
+        // Preserve counts and status already received while subsequent pages were in flight.
+        setAccounts((current) => {
+          const existing = new Map(current.map((item) => [item.id, item]));
+          return items.map((item) => existing.get(item.id) ?? item);
+        });
+      }
+      if (!items.length) {
         setFolders([]);
         setMessages([]);
         setActiveFolderId('');
-        setActiveMessageId('');
-        setActiveMessage(null);
+        closeMessage();
       }
     } catch (requestError) {
-      updateError(requestError, '加载邮箱档案失败');
+      if (!controller.signal.aborted) updateError(requestError, '加载邮箱档案失败');
     } finally {
-      setLoadingAccounts(false);
+      if (!controller.signal.aborted) setLoadingAccounts(false);
     }
   }
 
   async function loadFoldersForMailbox(mailboxId: string, method: MethodValue) {
-    const requestId = foldersRequestIdRef.current + 1;
-    foldersRequestIdRef.current = requestId;
+    if (currentScope.current !== scope) return;
+    foldersRequest.current?.abort();
+    const controller = new AbortController();
+    foldersRequest.current = controller;
     setLoadingFolders(true);
     try {
-      const items = await listFolders(mailboxId, method);
-      if (foldersRequestIdRef.current !== requestId) {
+      const items = await listFolders(mailboxId, method, controller.signal);
+      if (controller.signal.aborted) {
         return;
       }
       setFolders(items);
       setActiveFolderId((current) => {
-        if (items.some((item) => item.id === current)) {
+        if (current === 'INBOX' || items.some((item) => item.id === current)) {
           return current;
         }
         return items.find((item) => item.type === 'inbox')?.id ?? items[0]?.id ?? 'INBOX';
@@ -363,25 +408,23 @@ export default function Workspace() {
         );
       }
     } catch (requestError) {
-      if (foldersRequestIdRef.current !== requestId) {
+      if (controller.signal.aborted) {
         return;
       }
       updateError(requestError, '加载文件夹失败');
-      setFolders([]);
-      setActiveFolderId('');
     } finally {
-      if (foldersRequestIdRef.current === requestId) {
+      if (!controller.signal.aborted) {
         setLoadingFolders(false);
       }
     }
   }
 
   async function loadMessagesForFolder(nextPage = page, options?: { silent?: boolean }) {
-    if (!activeMailbox || !activeFolderId) {
-      return;
-    }
-    const requestId = messagesRequestIdRef.current + 1;
-    messagesRequestIdRef.current = requestId;
+    if (!activeMailbox || !activeFolderId || currentScope.current !== scope) return;
+    if (options?.silent && messagesRequest.current) return;
+    messagesRequest.current?.abort();
+    const controller = new AbortController();
+    messagesRequest.current = controller;
     const requestMailboxId = activeMailbox.id;
     const requestFolderId = activeFolderId;
     const requestMethod = activeMethod;
@@ -391,6 +434,7 @@ export default function Workspace() {
     }
     try {
       const response = await listMessages({
+        signal: controller.signal,
         mailboxId: requestMailboxId,
         method: requestMethod,
         folder: requestFolderId,
@@ -402,7 +446,7 @@ export default function Workspace() {
         hasAttachmentsOnly: filterAttachment,
         sortOrder,
       });
-      if (messagesRequestIdRef.current !== requestId) {
+      if (controller.signal.aborted || currentScope.current !== scope) {
         return;
       }
       // 静默刷新时识别新验证码邮件并通知
@@ -430,31 +474,12 @@ export default function Workspace() {
       setMessages(response.items);
       setListMeta(response.meta);
       setSelectedMessageIds((current) => current.filter((item) => response.items.some((message) => message.id === item)));
-      if (!response.items.some((message) => message.id === activeMessageId) && !pendingFocus) {
-        setActiveMessageId('');
-        setActiveMessage(null);
-        setThreadItems([]);
-      }
-      // 预取下一页，翻页更顺滑
-      if (response.meta.has_next && !silent) {
-        const prefetchPage = response.meta.page + 1;
-        void listMessages({
-          mailboxId: requestMailboxId,
-          method: requestMethod,
-          folder: requestFolderId,
-          page: prefetchPage,
-          pageSize: ITEMS_PER_PAGE,
-          keyword: deferredSearchQuery,
-          unreadOnly: filterUnread,
-          flaggedOnly: filterStarred,
-          hasAttachmentsOnly: filterAttachment,
-          sortOrder,
-        }).catch(() => {
-          // 预取失败忽略
-        });
+      if (!silent && !pendingFocus && currentMessageId.current === activeMessageId &&
+          activeMessageId && !response.items.some((item) => item.id === activeMessageId)) {
+        closeMessage();
       }
     } catch (requestError) {
-      if (messagesRequestIdRef.current !== requestId) {
+      if (controller.signal.aborted || currentScope.current !== scope) {
         return;
       }
       if (!silent) {
@@ -463,8 +488,9 @@ export default function Workspace() {
         setListMeta(EMPTY_PAGINATION);
       }
     } finally {
-      if (!silent && messagesRequestIdRef.current === requestId) {
-        setLoadingMessages(false);
+      if (messagesRequest.current === controller) {
+        messagesRequest.current = null;
+        if (!silent) setLoadingMessages(false);
       }
     }
   }
@@ -473,109 +499,92 @@ export default function Workspace() {
     if (!activeMailbox || !messageId) {
       return;
     }
-    const requestId = detailRequestIdRef.current + 1;
-    detailRequestIdRef.current = requestId;
-    const requestMailboxId = activeMailbox.id;
-    const requestMethod = activeMethod;
+    detailRequest.current?.abort();
+    const controller = new AbortController();
+    detailRequest.current = controller;
+    currentMessageId.current = messageId;
     setActiveMessageId(messageId);
-    // 先展示列表摘要，减少空白等待
-    if (preview && preview.id === messageId) {
-      setActiveMessage(preview);
-    }
+    setThreadItems([]);
+    setActiveMessage(preview?.id === messageId ? preview : null);
     setLoadingDetail(true);
     try {
       const message = await getMessage({
-        mailboxId: requestMailboxId,
-        method: requestMethod,
-        folder: folderId,
-        messageId,
+        mailboxId: activeMailbox.id, method: activeMethod, folder: folderId, messageId, signal: controller.signal,
       });
-      if (detailRequestIdRef.current !== requestId) {
-        return;
-      }
+      if (controller.signal.aborted || currentScope.current !== scope) return;
       setActiveMessage(message);
-      // 打开未读邮件时自动标已读，减少一次手动点击
-      if (!message.is_read && activeMailbox) {
-        void updateReadState({
-          mailboxId: requestMailboxId,
-          method: requestMethod,
-          folder: folderId,
-          messageId,
-          isRead: true,
-        })
-          .then((nextMessage) => {
-            if (detailRequestIdRef.current !== requestId) {
-              return;
-            }
-            updateMessageCollection(nextMessage);
-          })
-          .catch(() => {
-            // 自动标已读失败不打断阅读
-          });
+      if (!message.is_read) {
+        void patchState(message, 'is_read', true).catch(() => {
+          // The server did not acknowledge the change. Keep the unread indicator.
+        });
       }
     } catch (requestError) {
-      if (detailRequestIdRef.current !== requestId) {
-        return;
+      if (!controller.signal.aborted) {
+        closeMessage();
+        updateError(requestError, '加载邮件详情失败');
       }
-      updateError(requestError, '加载邮件详情失败');
     } finally {
-      if (detailRequestIdRef.current === requestId) {
-        setLoadingDetail(false);
-      }
-    }
-  }
-
-  async function loadThreadForMessage(message: Email | null) {
-    if (!activeMailbox || !message) {
-      setThreadItems([]);
-      return;
-    }
-    try {
-      const items = await getThread({
-        mailboxId: activeMailbox.id,
-        method: activeMethod,
-        folder: message.folderId,
-        messageId: message.id,
-        conversationId: message.conversation_id || undefined,
-      });
-      setThreadItems(items);
-    } catch {
-      setThreadItems([]);
+      if (!controller.signal.aborted) setLoadingDetail(false);
     }
   }
 
   async function loadOpsForMailbox(mailboxId: string) {
+    if (currentScope.current !== scope) return;
+    const requestId = ++opsRequestId.current;
     setLoadingOps(true);
     try {
       const [auditPayload, syncPayload] = await Promise.all([
-        listAuditLogs({ mailboxId, page: 1, pageSize: 12 }),
+        opsOpen ? listAuditLogs({ mailboxId, page: 1, pageSize: 12 }) : Promise.resolve({ items: [] }),
         getSyncStatus({ mailboxId }),
       ]);
+      if (requestId !== opsRequestId.current) return;
       setAuditLogs(auditPayload.items);
       setSyncItems(syncPayload.items);
     } catch {
+      if (requestId !== opsRequestId.current) return;
       setAuditLogs([]);
       setSyncItems([]);
     } finally {
-      setLoadingOps(false);
+      if (requestId === opsRequestId.current) setLoadingOps(false);
     }
   }
 
   async function loadRulesForMailbox(mailboxId: string) {
+    if (currentScope.current !== scope) return;
+    const requestId = ++ruleRequestId.current;
     setLoadingRules(true);
     try {
-      setRules(await listRules({ mailboxId }));
+      const items = await listRules({ mailboxId });
+      if (requestId === ruleRequestId.current) setRules(items);
     } catch (requestError) {
+      if (requestId !== ruleRequestId.current) return;
       updateError(requestError, '加载规则失败');
       setRules([]);
     } finally {
-      setLoadingRules(false);
+      if (requestId === ruleRequestId.current) setLoadingRules(false);
     }
   }
 
   useEffect(() => {
     void loadAccounts();
+    return () => {
+      accountsRequest.current?.abort();
+      foldersRequest.current?.abort();
+      messagesRequest.current?.abort();
+      detailRequest.current?.abort();
+      globalSearchRequest.current?.abort();
+      currentScope.current = '';
+    };
   }, []);
+
+  // React deferral alone does not debounce network requests.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDeferredSearchQuery(searchQuery.trim());
+      setPage(1);
+    }, searchQuery.trim() ? 280 : 0);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
 
   // Esc / 邮件快捷键
   useEffect(() => {
@@ -610,8 +619,7 @@ export default function Workspace() {
           return;
         }
         if (activeMessageId) {
-          setActiveMessageId('');
-          setActiveMessage(null);
+          closeMessage();
         }
         return;
       }
@@ -650,6 +658,7 @@ export default function Workspace() {
         }
         return;
       }
+      if (loadingDetail && (action === 'archive' || action === 'delete')) return;
       if (action === 'archive' && activeMessage) {
         void handleBatchAction('archive', [activeMessage.id]);
         return;
@@ -690,6 +699,7 @@ export default function Workspace() {
     activeMessage,
     messages,
     verificationCodes,
+    loadingDetail, scope, page, deferredSearchQuery, filterUnread, filterStarred, filterAttachment, sortOrder,
   ]);
 
   useEffect(() => {
@@ -703,14 +713,21 @@ export default function Workspace() {
       return;
     }
     void loadFoldersForMailbox(activeMailbox.id, activeMethod);
-    void loadOpsForMailbox(activeMailbox.id);
   }, [activeMailbox?.id, activeMethod]);
+
+  useEffect(() => {
+    if (activeMailbox) void loadOpsForMailbox(activeMailbox.id);
+  }, [activeMailbox?.id, activeMethod, opsOpen]);
 
   useEffect(() => {
     if (!activeMailbox || !activeFolderId) {
       return;
     }
     void loadMessagesForFolder(page);
+    return () => {
+      messagesRequest.current?.abort();
+      messagesRequest.current = null;
+    };
   }, [activeMailbox?.id, activeMethod, activeFolderId, page, deferredSearchQuery, filterUnread, filterStarred, filterAttachment, sortOrder]);
 
   useEffect(() => {
@@ -746,7 +763,21 @@ export default function Workspace() {
   ]);
 
   useEffect(() => {
-    void loadThreadForMessage(activeMessage);
+    if (loadingDetail || !activeMessage || !activeMailbox || detailSidebarCollapsed || threadPanelCollapsed) return;
+    const controller = new AbortController();
+    void getThread({
+      mailboxId: activeMailbox.id, method: activeMethod, folder: activeMessage.folderId,
+      messageId: activeMessage.id, conversationId: activeMessage.conversation_id || undefined,
+      signal: controller.signal,
+    }).then((items) => {
+      if (!controller.signal.aborted) setThreadItems(items);
+    }).catch(() => {
+      if (!controller.signal.aborted) setThreadItems([]);
+    });
+    return () => controller.abort();
+  }, [scope, activeMessage?.id, activeMessage?.conversation_id, loadingDetail, detailSidebarCollapsed, threadPanelCollapsed]);
+
+  useEffect(() => {
     if (!activeMessage) {
       setMetaForm(EMPTY_META_FORM);
       return;
@@ -759,7 +790,7 @@ export default function Workspace() {
       snoozedUntil: toDatetimeLocalValue(meta.snoozed_until),
       status: meta.status || 'active',
     });
-  }, [activeMessage]);
+  }, [activeMessage?.id, activeMessage?.meta]);
 
   useEffect(() => {
     if (!rulesOpen || !activeMailbox) {
@@ -782,7 +813,7 @@ export default function Workspace() {
     }
     void (async () => {
       await loadMessageDetail(pendingFocus.messageId, pendingFocus.folderId);
-      setPendingFocus(null);
+      setPendingFocus((current) => current === pendingFocus ? null : current);
     })();
   }, [pendingFocus, activeMailbox?.id, activeFolderId]);
 
@@ -819,26 +850,33 @@ export default function Workspace() {
     }
   }
 
-  function selectMailbox(accountId: string) {
+  function selectMailbox(accountId: string, folderId = 'INBOX') {
     if (accountId === activeMailboxId) {
       setMobileNavOpen(false);
       return;
     }
-    messagesRequestIdRef.current += 1;
-    detailRequestIdRef.current += 1;
-    foldersRequestIdRef.current += 1;
-    seenMessageIdsRef.current = new Set();
+    foldersRequest.current?.abort();
+    ++opsRequestId.current;
+    ++ruleRequestId.current;
+    setRules([]);
+    setAuditLogs([]);
+    setSyncItems([]);
+    seenMessageIdsRef.current.clear();
     setActiveMailboxId(accountId);
     setRecentIds(touchRecentMailbox(accountId));
     setFolders([]);
-    setActiveFolderId('');
+    switchFolder(folderId);
+  }
+
+  function switchFolder(folderId: string) {
+    messagesRequest.current?.abort();
+    closeMessage();
+    setPendingFocus(null);
+    setActiveFolderId(folderId);
     setMessages([]);
     setListMeta(EMPTY_PAGINATION);
     setPage(1);
     setSelectedMessageIds([]);
-    setActiveMessageId('');
-    setActiveMessage(null);
-    setThreadItems([]);
     setMobileNavOpen(false);
   }
 
@@ -888,8 +926,18 @@ export default function Workspace() {
   }
 
   function updateMessageCollection(nextMessage: Email) {
+    if (currentScope.current !== scope) return;
     setMessages((current) => current.map((item) => (item.id === nextMessage.id ? { ...item, ...nextMessage } : item)));
-    setActiveMessage(nextMessage);
+    setActiveMessage((current) => current?.id === nextMessage.id ? nextMessage : current);
+  }
+
+  async function patchState(message: Email, field: 'is_read' | 'is_flagged', value: boolean) {
+    const confirmed = await patchMessageState(activeMailboxId, activeMethod, message, field, value);
+    if (currentScope.current !== scope) return;
+    const apply = (item: Email) => item.id === message.id && item.folderId === message.folderId
+      ? { ...item, [field]: confirmed } : item;
+    setMessages((items) => items.map(apply));
+    setActiveMessage((current) => current && apply(current));
   }
 
   async function handleSingleStateUpdate(type: 'read' | 'flag', value: boolean) {
@@ -898,23 +946,7 @@ export default function Workspace() {
     }
     setBusyAction(type);
     try {
-      const nextMessage =
-        type === 'read'
-          ? await updateReadState({
-              mailboxId: activeMailbox.id,
-              method: activeMethod,
-              folder: activeMessage.folderId,
-              messageId: activeMessage.id,
-              isRead: value,
-            })
-          : await updateFlagState({
-              mailboxId: activeMailbox.id,
-              method: activeMethod,
-              folder: activeMessage.folderId,
-              messageId: activeMessage.id,
-              isFlagged: value,
-            });
-      updateMessageCollection(nextMessage);
+      await patchState(activeMessage, type === 'read' ? 'is_read' : 'is_flagged', value);
       updateNotice('邮件状态已更新');
     } catch (requestError) {
       updateError(requestError, '更新邮件状态失败');
@@ -941,13 +973,12 @@ export default function Workspace() {
         action,
         destinationFolder,
       });
+      if (currentScope.current !== scope) return;
       const clearsActiveMessage = action === 'delete' || action === 'archive' || action === 'move';
-      if (clearsActiveMessage && messageIds.includes(activeMessageId)) {
-        setActiveMessage(null);
-        setActiveMessageId('');
-      }
-      setSelectedMessageIds((current) => current.filter((item) => !messageIds.includes(item)));
-      if (!clearsActiveMessage && activeMessage && messageIds.includes(activeMessage.id)) {
+      const succeeded = new Set(payload.results.filter((row) => row.success).map((row) => row.message_id));
+      if (clearsActiveMessage && succeeded.has(currentMessageId.current)) closeMessage();
+      setSelectedMessageIds((current) => current.filter((item) => !succeeded.has(item)));
+      if (!clearsActiveMessage && activeMessage && succeeded.has(activeMessage.id)) {
         const nextRead =
           action === 'mark_read' ? true : action === 'mark_unread' ? false : activeMessage.is_read;
         const nextFlagged =
@@ -959,8 +990,7 @@ export default function Workspace() {
         });
       }
       updateNotice(`操作完成，成功 ${payload.summary.succeeded} 条，失败 ${payload.summary.failed} 条`);
-      await loadMessagesForFolder(page);
-      await loadOpsForMailbox(activeMailbox.id);
+      await Promise.all([loadMessagesForFolder(page), loadOpsForMailbox(activeMailbox.id)]);
     } catch (requestError) {
       updateError(requestError, '批量操作失败');
     } finally {
@@ -980,11 +1010,10 @@ export default function Workspace() {
         folder: activeMessage.folderId,
         messageId: activeMessage.id,
       });
-      setActiveMessage(null);
-      setActiveMessageId('');
+      if (currentScope.current !== scope) return;
+      if (currentMessageId.current === activeMessage.id) closeMessage();
       updateNotice('邮件已删除');
-      await loadMessagesForFolder(page);
-      await loadOpsForMailbox(activeMailbox.id);
+      await Promise.all([loadMessagesForFolder(page), loadOpsForMailbox(activeMailbox.id)]);
     } catch (requestError) {
       updateError(requestError, '删除邮件失败');
     } finally {
@@ -1235,32 +1264,39 @@ export default function Workspace() {
   }
 
   async function executeGlobalSearch(nextPage = 1) {
+    globalSearchRequest.current?.abort();
     if (!globalSearchQuery.trim()) {
+      setGlobalSearchLoading(false);
       setGlobalSearchResults([]);
       setGlobalSearchMeta(EMPTY_PAGINATION);
       return;
     }
+    const controller = new AbortController();
+    globalSearchRequest.current = controller;
     setGlobalSearchLoading(true);
     try {
       const payload = await searchMessages({
+        signal: controller.signal,
         query: globalSearchQuery.trim(),
         mailboxIds: !searchAcrossAll && activeMailbox ? [activeMailbox.id] : undefined,
         page: nextPage,
         pageSize: 20,
         sortOrder: 'desc',
       });
+      if (controller.signal.aborted) return;
       setGlobalSearchResults(payload.items);
       setGlobalSearchMeta(payload.meta);
     } catch (requestError) {
-      updateError(requestError, '统一搜索失败');
+      if (!controller.signal.aborted) updateError(requestError, '统一搜索失败');
     } finally {
-      setGlobalSearchLoading(false);
+      if (!controller.signal.aborted) setGlobalSearchLoading(false);
     }
   }
 
   function jumpToMessage(message: Email) {
     setSearchOpen(false);
     setSearchQuery('');
+    setDeferredSearchQuery('');
     setFilterUnread(false);
     setFilterStarred(false);
     setFilterAttachment(false);
@@ -1269,7 +1305,9 @@ export default function Workspace() {
     if (!targetMailboxId) {
       return;
     }
-    setActiveMailboxId(targetMailboxId);
+    const targetFolder = message.folderId || 'INBOX';
+    if (targetMailboxId !== activeMailboxId) selectMailbox(targetMailboxId, targetFolder);
+    else if (targetFolder !== activeFolderId) switchFolder(targetFolder);
     setPendingFocus({
       mailboxId: targetMailboxId,
       folderId: message.folderId || 'INBOX',
@@ -1416,7 +1454,7 @@ export default function Workspace() {
       loadingLabel={t('loading')}
       foldersLabel={t('folders')}
       folders={folders}
-      activeFolderId={activeFolderId}
+      activeFolderId={activeFolder?.id ?? activeFolderId}
       activeFolder={activeFolder}
       capabilities={capabilities}
       accountActionBusy={accountActionBusy}
@@ -1442,10 +1480,8 @@ export default function Workspace() {
       onRenameFolder={() => void handleFolderAction('rename')}
       onDeleteFolder={() => void handleFolderAction('delete')}
       onSelectFolder={(folderId) => {
-        setActiveFolderId(folderId);
-        setPage(1);
-        setSelectedMessageIds([]);
-        setMobileNavOpen(false);
+        if (folderId === activeFolderId) setMobileNavOpen(false);
+        else switchFolder(folderId);
       }}
     />
   );
@@ -1496,7 +1532,7 @@ export default function Workspace() {
         searchQuery={searchQuery}
         listSearchRef={listSearchRef}
         toolsMenuRef={toolsMenuRef}
-        loadingMessages={loadingMessages}
+        loadingMessages={loadingMessages || loadingAccounts}
         busyAction={busyAction}
         capabilities={capabilities}
         hasActiveMailbox={Boolean(activeMailbox)}
@@ -1513,10 +1549,7 @@ export default function Workspace() {
         allVisibleSelected={allVisibleSelected}
         listMeta={listMeta}
         onOpenMobileNav={() => setMobileNavOpen(true)}
-        onSearchQueryChange={(value) => {
-          setSearchQuery(value);
-          setPage(1);
-        }}
+        onSearchQueryChange={setSearchQuery}
         onRefresh={() => void refreshEverything()}
         onCompose={() => openCompose('new')}
         onOpenShortcuts={() => setShortcutsOpen(true)}
@@ -1581,6 +1614,7 @@ export default function Workspace() {
         }}
         onClearFilters={() => {
           setSearchQuery('');
+          setDeferredSearchQuery('');
           setFilterUnread(false);
           setFilterStarred(false);
           setFilterAttachment(false);
@@ -1632,7 +1666,7 @@ export default function Workspace() {
         metaForm={metaForm}
         busyAction={busyAction}
         threadItems={threadItems}
-        onCloseMessage={() => setActiveMessageId('')}
+        onCloseMessage={closeMessage}
         onEditDraft={openDraftEditor}
         onReply={(message) => openCompose('reply', message)}
         onReplyAll={(message) => openCompose('replyAll', message)}

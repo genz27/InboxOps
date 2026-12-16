@@ -397,7 +397,7 @@ export function mapMessage(raw: MessageSummary | MessageDetail | JsonRecord, met
   const headerPayload = formatHeaders(record.headers);
   return {
     id: asString(record.message_id ?? record.id),
-    mailboxId: asString(record.mailbox_id),
+    mailboxId: typeof record.mailbox_id === 'number' ? String(record.mailbox_id) : asString(record.mailbox_id),
     mailboxLabel: asString(record.mailbox_label),
     mailboxEmail: asString(record.mailbox_email),
     subject: asString(record.subject, '无主题'),
@@ -421,7 +421,7 @@ export function mapMessage(raw: MessageSummary | MessageDetail | JsonRecord, met
     attachments: Array.isArray(record.attachments)
       ? record.attachments.map((item) => mapAttachment(asRecord(item)))
       : [],
-    folderId: asString(record.folder, 'INBOX'),
+    folderId: asString(record.folder ?? record.folder_id, 'INBOX'),
     method: normalizeMethod(record.method, methodFallback),
     meta: mapMeta(record.meta),
     in_reply_to: asString(record.in_reply_to),
@@ -498,48 +498,36 @@ export async function changeAdminPassword(payload: {
   });
 }
 
-export async function listMailboxes(params?: { q?: string; page?: number; page_size?: number }): Promise<EmailAccount[]> {
-  // 单页查询：调用方明确指定 page 时只取该页。
-  if (params?.page != null) {
-    const query = new URLSearchParams();
-    query.set('page', String(params.page));
-    query.set('page_size', String(params.page_size ?? 100));
-    if (params?.q) {
-      query.set('q', params.q);
-    }
-    const payload = await requestJson<{ items: MailboxSummary[] }>(`/api/mailboxes?${query.toString()}`);
-    return payload.items.map(mapMailbox);
-  }
-
-  // 默认拉全量，避免账号超过 100 时侧边栏/账号页静默截断。
+export async function listMailboxes(params?: {
+  q?: string;
+  page?: number;
+  page_size?: number;
+  signal?: AbortSignal;
+  onFirstPage?: (accounts: EmailAccount[]) => void;
+}): Promise<EmailAccount[]> {
   const pageSize = Math.min(Math.max(params?.page_size ?? 100, 1), 100);
-  const accounts: EmailAccount[] = [];
-  let page = 1;
-  let totalPages = 1;
+  const readPage = async (page: number) => {
+    const query = new URLSearchParams({ page: String(page), page_size: String(pageSize) });
+    if (params?.q) query.set('q', params.q);
+    return requestJson<{ items: MailboxSummary[]; meta?: PaginationMeta }>(
+      '/api/mailboxes?' + query, { signal: params?.signal },
+    );
+  };
 
-  while (page <= totalPages) {
-    const query = new URLSearchParams();
-    query.set('page', String(page));
-    query.set('page_size', String(pageSize));
-    if (params?.q) {
-      query.set('q', params.q);
-    }
-    const payload = await requestJson<{
-      items: MailboxSummary[];
-      meta?: PaginationMeta;
-    }>(`/api/mailboxes?${query.toString()}`);
-    accounts.push(...payload.items.map(mapMailbox));
-    totalPages = Math.max(asNumber(payload.meta?.total_pages, 1), 1);
-    if (payload.items.length === 0) {
-      break;
-    }
-    page += 1;
-    // 防御性上限，避免异常 meta 导致死循环
-    if (page > 50) {
-      break;
+  const first = await readPage(params?.page ?? 1);
+  const accounts = first.items.map(mapMailbox);
+  const pages = Math.min(50, asNumber(first.meta?.total_pages, 1));
+  if (params?.page != null || !accounts.length || pages <= 1) return accounts;
+
+  // Start the inbox while later account pages load. Keep server order and cap fan-out.
+  params?.onFirstPage?.(accounts.slice());
+  for (let page = 2; page <= pages; page += 3) {
+    const batch = await Promise.all(Array.from({ length: Math.min(3, pages - page + 1) }, (_, i) => readPage(page + i)));
+    for (const { items } of batch) {
+      if (!items.length) return accounts;
+      accounts.push(...items.map(mapMailbox));
     }
   }
-
   return accounts;
 }
 
@@ -632,8 +620,9 @@ export async function importMailboxes(
   };
 }
 
-export async function listFolders(mailboxId: string, method?: MailMethod): Promise<Folder[]> {
+export async function listFolders(mailboxId: string, method?: MailMethod, signal?: AbortSignal): Promise<Folder[]> {
   const payload = await requestJson<{ folders: FolderItem[] }>('/api/mailbox/folders', {
+    signal,
     method: 'POST',
     headers: JSON_HEADERS,
     body: JSON.stringify({
@@ -698,6 +687,7 @@ export async function deleteFolder(params: {
 }
 
 export async function listMessages(params: {
+  signal?: AbortSignal;
   mailboxId: string;
   method: MailMethod;
   folder: string;
@@ -713,6 +703,7 @@ export async function listMessages(params: {
   meta: PaginationMeta;
 }> {
   const payload = await requestJson<{ messages: MessageSummary[]; meta: PaginationMeta }>('/api/mailbox/messages', {
+    signal: params.signal,
     method: 'POST',
     headers: JSON_HEADERS,
     body: JSON.stringify({
@@ -735,12 +726,14 @@ export async function listMessages(params: {
 }
 
 export async function getMessage(params: {
+  signal?: AbortSignal;
   mailboxId: string;
   method: MailMethod;
   folder: string;
   messageId: string;
 }): Promise<Email> {
   const payload = await requestJson<{ message: MessageDetail }>('/api/mailbox/message', {
+    signal: params.signal,
     method: 'POST',
     headers: JSON_HEADERS,
     body: JSON.stringify({
@@ -751,6 +744,25 @@ export async function getMessage(params: {
     }),
   });
   return mapMessage(payload.message, params.method);
+}
+
+// Compact state acknowledgement: don't download or replace the body, attachments or local notes.
+export async function patchMessageState(
+  mailboxId: string, method: MailMethod, message: Email, field: 'is_read' | 'is_flagged', value: boolean,
+): Promise<boolean> {
+  const endpoint = field === 'is_read' ? 'read-state' : 'flag-state';
+  const result = await requestJson<JsonRecord>('/api/mailbox/message/' + endpoint, {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    body: JSON.stringify({
+      mailbox_id: Number(mailboxId), method, folder: message.folderId,
+      message_id: message.id, state_only: true, [field]: value,
+    }),
+  });
+  if (result.message_id !== message.id || typeof result[field] !== 'boolean') {
+    throw new Error('邮件状态响应不匹配');
+  }
+  return result[field];
 }
 
 export async function updateReadState(params: {
@@ -991,6 +1003,7 @@ export async function updateMessageMeta(params: {
 }
 
 export async function searchMessages(params: {
+  signal?: AbortSignal;
   query?: string;
   mailboxIds?: string[];
   method?: MailMethod;
@@ -1006,6 +1019,7 @@ export async function searchMessages(params: {
   sortOrder?: 'asc' | 'desc';
 }): Promise<{ items: Email[]; meta: PaginationMeta }> {
   const payload = await requestJson<{ items: MessageSummary[]; meta: PaginationMeta }>('/api/mailboxes/messages/search', {
+    signal: params.signal,
     method: 'POST',
     headers: JSON_HEADERS,
     body: JSON.stringify({
@@ -1031,6 +1045,7 @@ export async function searchMessages(params: {
 }
 
 export async function getThread(params: {
+  signal?: AbortSignal;
   mailboxId: string;
   method?: MailMethod;
   folder?: string;
@@ -1038,6 +1053,7 @@ export async function getThread(params: {
   conversationId?: string;
 }): Promise<Email[]> {
   const payload = await requestJson<{ items: MessageDetail[] }>('/api/mailbox/thread', {
+    signal: params.signal,
     method: 'POST',
     headers: JSON_HEADERS,
     body: JSON.stringify({

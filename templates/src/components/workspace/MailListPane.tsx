@@ -5,7 +5,6 @@ import {
   Clock,
   FilePlus2,
   Keyboard,
-  LoaderCircle,
   Mail,
   Menu,
   MoreHorizontal,
@@ -151,7 +150,7 @@ export function MailListPane({
   return (
     <div
       className={cn(
-        'flex w-full shrink-0 flex-col border-r border-white/10 bg-black md:w-[28rem]',
+        'flex w-full shrink-0 flex-col border-r border-white/10 bg-[#0b0d10] md:w-[min(40vw,27rem)] lg:w-[min(32vw,27rem)]',
         activeMessageId ? 'hidden md:flex' : 'flex',
       )}
     >
@@ -160,9 +159,10 @@ export function MailListPane({
           <Button variant="outline" size="icon" className="h-9 w-9 lg:hidden" onClick={onOpenMobileNav} title="打开邮箱列表">
             <Menu className="h-4 w-4" />
           </Button>
-          <div className="relative min-w-[180px] flex-1">
+          <div className="relative min-w-[9rem] flex-1">
             <Search className="absolute left-2.5 top-2 h-4 w-4 text-white/40" />
             <Input
+              aria-label={labels.search}
               ref={listSearchRef}
               value={searchQuery}
               onChange={(event) => onSearchQueryChange(event.target.value)}
@@ -171,7 +171,7 @@ export function MailListPane({
             />
           </div>
           <Button variant="outline" onClick={onRefresh} disabled={loadingMessages || busyAction !== ''}>
-            <RefreshCw className={cn('mr-2 h-4 w-4', loadingMessages && 'animate-spin')} />
+            <RefreshCw className={cn('mr-2 h-4 w-4', loadingMessages && 'motion-safe:animate-spin')} />
             {labels.refresh}
           </Button>
           <Button
@@ -291,7 +291,7 @@ export function MailListPane({
         ) : null}
 
         {latestJob ? (
-          <div className="flex flex-wrap items-center gap-2 text-[11px] text-white/45">
+          <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums text-white/55">
             <span>同步：{latestJob.status}</span>
             {latestJob.processed_messages != null ? <span>处理 {latestJob.processed_messages} 封</span> : null}
             {latestJob.finished_at ? <span>完成于 {formatMailDate(latestJob.finished_at, 'MM-dd HH:mm')}</span> : null}
@@ -299,12 +299,18 @@ export function MailListPane({
         ) : null}
       </div>
 
-      <div className="relative min-h-0 flex-1 overflow-y-auto">
+      <span role="status" className="sr-only">{loadingMessages ? labels.loading : ''}</span>
+      <div key={listMeta.page} aria-busy={loadingMessages} className="relative min-h-0 flex-1 overflow-y-auto">
         {loadingMessages && messages.length === 0 ? (
-          <div className="flex h-full items-center justify-center gap-2 text-sm text-white/45">
-            <LoaderCircle className="h-4 w-4 animate-spin" />
-            {labels.loading}
-          </div>
+          <ul className="mail-placeholders divide-y divide-white/10" aria-hidden="true" inert>
+            {Array.from({ length: 7 }, (_, index) => (
+              <li key={index} className="space-y-3 px-5 py-4">
+                <h3 className="w-2/5" />
+                <p className={index % 2 ? 'w-4/5' : 'w-3/5'} />
+                <p className="w-11/12" />
+              </li>
+            ))}
+          </ul>
         ) : messages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-sm text-white/45">
             <Mail className="h-8 w-8 text-white/35" />
@@ -320,55 +326,59 @@ export function MailListPane({
             ) : null}
           </div>
         ) : (
-          <div className={cn('divide-y divide-white/10', loadingMessages && 'opacity-60')}>
+          <div className="divide-y divide-white/10">
             {messages.map((message) => (
               <div
                 key={message.id}
-                onClick={() => onOpenMessage(message)}
                 className={cn(
-                  'cursor-pointer px-3 py-3 transition-colors hover:bg-white/5',
-                  activeMessageId === message.id && 'bg-white/10',
-                  !message.is_read && 'font-medium',
+                  'flex items-start gap-3 border-l-[3px] px-3 py-3 transition-colors',
+                  activeMessageId === message.id
+                    ? 'border-l-sky-400 bg-sky-400/10'
+                    : 'border-l-transparent hover:bg-white/5',
                 )}
               >
-                <div className="flex items-start gap-3">
-                  <input
-                    type="checkbox"
-                    className="mt-1 rounded border-white/20"
-                    checked={selectedMessageIds.includes(message.id)}
-                    onChange={(event) => {
-                      event.stopPropagation();
-                      onToggleMessageSelected(message.id);
-                    }}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="mb-1 flex items-center justify-between gap-3">
-                      <span className="truncate text-sm text-white">{message.sender}</span>
-                      <span className="shrink-0 text-[11px] text-white/45">
-                        {formatMailDate(message.date, 'MM-dd HH:mm')}
-                      </span>
-                    </div>
-                    <div className="truncate text-sm text-white/85">{message.subject}</div>
-                    <div className="mt-1 line-clamp-2 text-xs text-white/45">{message.preview}</div>
-                    <div className="mt-2 flex items-center gap-2">
-                      {message.is_flagged ? <Star className="h-3.5 w-3.5 fill-amber-400 text-amber-400" /> : null}
-                      {message.has_attachments ? <Paperclip className="h-3.5 w-3.5 text-white/40" /> : null}
-                      {message.importance === 'high' ? <AlertCircle className="h-3.5 w-3.5 text-red-500" /> : null}
-                      {(message.meta?.tags?.length ?? 0) > 0 ? (
-                        <Badge variant="outline" className="max-w-[9rem] truncate">
-                          {message.meta?.tags?.join(', ')}
-                        </Badge>
-                      ) : null}
-                    </div>
+                <input
+                  type="checkbox"
+                  aria-label={message.subject}
+                  className="mt-1 rounded border-white/20 accent-sky-400"
+                  checked={selectedMessageIds.includes(message.id)}
+                  onChange={() => onToggleMessageSelected(message.id)}
+                />
+                <button
+                  type="button"
+                  aria-current={activeMessageId === message.id ? 'true' : undefined}
+                  onClick={() => onOpenMessage(message)}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <div className="mb-1 flex items-center justify-between gap-3">
+                    <span className={cn('flex min-w-0 items-center gap-2 text-sm', message.is_read ? 'text-white/75' : 'font-semibold text-white')}>
+                      {!message.is_read && <span aria-label={labels.unread} className="size-2 shrink-0 rounded-full bg-sky-400" />}
+                      <span className="truncate">{message.sender}</span>
+                    </span>
+                    <span className="shrink-0 text-[11px] tabular-nums text-white/60">
+                      {formatMailDate(message.date, 'MM-dd HH:mm')}
+                    </span>
                   </div>
-                </div>
+                  <div className={cn('truncate text-sm', message.is_read ? 'text-white/85' : 'font-semibold text-white')}>{message.subject}</div>
+                  <div className="mt-1 line-clamp-2 text-xs leading-5 text-white/60">{message.preview}</div>
+                  <div className="mt-2 flex items-center gap-2 empty:hidden">
+                    {message.is_flagged ? <Star className="h-3.5 w-3.5 fill-amber-400 text-amber-400" /> : null}
+                    {message.has_attachments ? <Paperclip className="h-3.5 w-3.5 text-white/40" /> : null}
+                    {message.importance === 'high' ? <AlertCircle className="h-3.5 w-3.5 text-red-500" /> : null}
+                    {(message.meta?.tags?.length ?? 0) > 0 ? (
+                      <Badge variant="outline" className="max-w-[9rem] truncate">
+                        {message.meta?.tags?.join(', ')}
+                      </Badge>
+                    ) : null}
+                  </div>
+                </button>
               </div>
             ))}
           </div>
         )}
       </div>
 
-      <div className="flex items-center justify-between border-t border-white/10 px-3 py-2 text-xs text-white/45">
+      <div className="flex items-center justify-between border-t border-white/10 px-3 py-2 text-xs text-white/65">
         <label className="flex items-center gap-2">
           <input
             type="checkbox"
